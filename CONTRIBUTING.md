@@ -1,14 +1,14 @@
-# Contributing to SwarmLLM
+# Contributing to TedLasso AI
 
-Thanks for your interest in SwarmLLM. This document covers the basics for getting a contribution merged.
+Thanks for your interest in TedLasso AI. This document covers the basics for getting a contribution merged.
 
 ## Building from Source
 
 Requires Rust 1.90+.
 
 ```bash
-git clone https://github.com/enapt/SwarmLLM.git
-cd SwarmLLM
+git clone https://github.com/adityamourya-hub/tedlasso-ai.git
+cd tedlasso-ai
 
 # CPU-only
 cargo build --release
@@ -95,7 +95,7 @@ package, so a workspace-root `cargo test` never compiles them.
 
 ## Reporting Bugs
 
-Open a [GitHub Issue](https://github.com/enapt/SwarmLLM/issues) using the bug report template. Include:
+Open a [GitHub Issue](https://github.com/adityamourya-hub/tedlasso-ai/issues) using the bug report template. Include:
 
 - Steps to reproduce
 - Expected vs actual behavior
@@ -104,7 +104,7 @@ Open a [GitHub Issue](https://github.com/enapt/SwarmLLM/issues) using the bug re
 
 ## Requesting Features
 
-Open a [GitHub Issue](https://github.com/enapt/SwarmLLM/issues) using the feature request template. Describe the use case, not just the solution.
+Open a [GitHub Issue](https://github.com/adityamourya-hub/tedlasso-ai/issues) using the feature request template. Describe the use case, not just the solution.
 
 ## Docker
 

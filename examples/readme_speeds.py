@@ -11,7 +11,7 @@ on the PREVIOUS release's records — the newest the gate has measured
 (.claude/rules/completeness.md § "README speeds"; guard
 `the_readme_speeds_are_reviewed_at_every_release`).
 
-usage: python3 -I examples/readme_speeds.py ~/swarmllm-gate/v0.3.260-alpha/out/speed.jsonl [README.md]
+usage: python3 -I examples/readme_speeds.py ~/swarmllm-gate/v0.3.260-alpha/out/speed.jsonl [docs/UPSTREAM_RESULTS.md]
 
 The version is read from the path: the gate writes under `v<version>/`. A check whose
 speed step cannot be used (another program on the card, arms that swung in both
@@ -111,7 +111,7 @@ def main():
     found = re.search(r"v(\d+\.\d+\.\d+)", str(source))
     if not found:
         sys.exit(f"{source}: no v<version> in the path (the gate writes under v<version>/)")
-    readme = Path(sys.argv[2]) if len(sys.argv) == 3 else Path(__file__).resolve().parent.parent / "README.md"
+    readme = Path(sys.argv[2]) if len(sys.argv) == 3 else Path(__file__).resolve().parent.parent / "docs/UPSTREAM_RESULTS.md"
     records = [json.loads(line) for line in source.read_text().splitlines() if line.strip()]
     text = readme.read_text()
     start, end = text.find(BEGIN), text.find(END)

@@ -6721,7 +6721,8 @@ fn readme_test_counts(text: &str) -> Vec<(u32, u32)> {
 #[test]
 fn the_readme_test_counts_agree_with_each_other_and_with_claude_md() {
     let root = repo_root();
-    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
+    let readme = std::fs::read_to_string(root.join("docs/UPSTREAM_RESULTS.md"))
+        .expect("docs/UPSTREAM_RESULTS.md");
     let claude = std::fs::read_to_string(root.join("CLAUDE.md")).expect("CLAUDE.md");
 
     let canonical_lib: u32 = claude
@@ -6740,13 +6741,13 @@ fn the_readme_test_counts_agree_with_each_other_and_with_claude_md() {
     let found = readme_test_counts(&readme);
     assert!(
         !found.is_empty(),
-        "README.md no longer states a test count in the `<n> lib tests + <n> integration tests`          form this guard reads. Either restore that wording or update the guard."
+        "docs/UPSTREAM_RESULTS.md no longer states a test count in the `<n> lib tests + <n> integration tests`          form this guard reads. Either restore that wording or update the guard."
     );
     for (lib, integ) in &found {
         assert_eq!(
             (*lib, *integ),
             (canonical_lib, canonical_integ),
-            "README.md claims {lib} lib + {integ} integration tests; CLAUDE.md says              {canonical_lib} + {canonical_integ}. The README states this figure in more than one              place and they must all match CLAUDE.md, which is the one re-measured after a run.              All README occurrences found: {found:?}"
+            "docs/UPSTREAM_RESULTS.md claims {lib} lib + {integ} integration tests; CLAUDE.md says              {canonical_lib} + {canonical_integ}. The README states this figure in more than one              place and they must all match CLAUDE.md, which is the one re-measured after a run.              All README occurrences found: {found:?}"
         );
     }
 }
@@ -6856,7 +6857,7 @@ fn readme_speed_problems(
         readme.find("<!-- speeds:end -->"),
     ) else {
         return vec![
-            "README.md has lost its `<!-- speeds:begin … -->` / `<!-- speeds:end -->` \
+            "docs/UPSTREAM_RESULTS.md has lost its `<!-- speeds:begin … -->` / `<!-- speeds:end -->` \
                      markers, which this guard reads. Restore them or update the guard."
                 .into(),
         ];
@@ -6870,7 +6871,7 @@ fn readme_speed_problems(
         .map(|s| s.trim_end_matches(['.', ',']).to_string());
     if stamp.as_deref() != Some(cargo_version) {
         problems.push(format!(
-            "README.md's speed section says `reviewed for {}` but Cargo.toml is {cargo_version}. \
+            "docs/UPSTREAM_RESULTS.md's speed section says `reviewed for {}` but Cargo.toml is {cargo_version}. \
              A release's bump commit refreshes it (.claude/rules/completeness.md § \"README \
              speeds\"): run `python3 -I examples/readme_speeds.py \
              ~/swarmllm-gate/v<previous release>/out/speed.jsonl`, measure again or remove any \
@@ -6916,7 +6917,7 @@ fn readme_speed_problems(
                 skipped.push(v.clone())
             }
             Some(v) if why_words >= 5 => problems.push(format!(
-                "README.md skips the v{v} release check, but the table is not older than it \
+                "docs/UPSTREAM_RESULTS.md skips the v{v} release check, but the table is not older than it \
                  (or v{v} was never released): remove its `release-check:skipped` marker."
             )),
             _ => problems.push(
@@ -6935,20 +6936,20 @@ fn readme_speed_problems(
         Some(b) => match cited_versions(b).first() {
             Some(v) if newest.contains(&v) => {}
             Some(v) => problems.push(format!(
-                "README.md's one-computer table is from the v{v} release check, but the newest \
+                "docs/UPSTREAM_RESULTS.md's one-computer table is from the v{v} release check, but the newest \
                  releases are {newest:?}: run `python3 -I examples/readme_speeds.py \
                  ~/swarmllm-gate/v<newest checked>/out/speed.jsonl` (it writes that block). \
                  If that check shared the machine with another program, skip it by name \
                  instead: `<!-- release-check:skipped v<x.y.z> — <why> -->`."
             )),
             None => problems.push(
-                "README.md's release-check block names no version; regenerate it with \
+                "docs/UPSTREAM_RESULTS.md's release-check block names no version; regenerate it with \
                  examples/readme_speeds.py."
                     .into(),
             ),
         },
         None => problems.push(
-            "README.md's speed section has lost its `<!-- release-check:begin/end -->` \
+            "docs/UPSTREAM_RESULTS.md's speed section has lost its `<!-- release-check:begin/end -->` \
              markers, which examples/readme_speeds.py writes between."
                 .into(),
         ),
@@ -6956,7 +6957,7 @@ fn readme_speed_problems(
     for v in cited_versions(section) {
         if !released_bare.contains(&v) {
             problems.push(format!(
-                "README.md's speed section cites v{v}, which no CHANGELOG heading names. The \
+                "docs/UPSTREAM_RESULTS.md's speed section cites v{v}, which no CHANGELOG heading names. The \
                  README shows what users can download: a figure only main has waits for the \
                  release that ships it."
             ));
@@ -6969,7 +6970,7 @@ fn readme_speed_problems(
     let visible = without_html_comments(section);
     for v in cited_versions(&visible) {
         problems.push(format!(
-            "README.md's speed section shows v{v} to its readers. Keep the version a figure was \
+            "docs/UPSTREAM_RESULTS.md's speed section shows v{v} to its readers. Keep the version a figure was \
              measured on in an HTML comment (`<!-- measured on v{v} -->`); the reader sees only \
              current figures."
         ));
@@ -6991,7 +6992,7 @@ fn readme_speed_problems(
     let words: Vec<&str> = visible.split(|c: char| !c.is_ascii_alphabetic()).collect();
     for month in MONTHS.iter().filter(|m| words.contains(m)) {
         problems.push(format!(
-            "README.md's speed section dates a figure (\"{month}\"). It shows current figures \
+            "docs/UPSTREAM_RESULTS.md's speed section dates a figure (\"{month}\"). It shows current figures \
              only: measure it again, or remove it."
         ));
     }
@@ -7016,7 +7017,7 @@ fn readme_speed_problems(
             (Some(day), Some(newest)) => {
                 if newest - day > README_SPEED_MAX_AGE_DAYS {
                     problems.push(format!(
-                        "README.md's speed section has a figure measured on v{v}, {} days \
+                        "docs/UPSTREAM_RESULTS.md's speed section has a figure measured on v{v}, {} days \
                          before the newest release; it shows figures from the last \
                          {README_SPEED_MAX_AGE_DAYS} days only. Measure it again on the \
                          current release, or remove it.",
@@ -7042,7 +7043,7 @@ fn readme_speed_problems(
 /// outlived both features it was credited to (gotcha #257). So the section
 /// carries the version it was last reviewed for, and a bump that changes
 /// `Cargo.toml`'s version without reviewing it fails here; the commit gate
-/// runs this file on any commit touching `Cargo.toml` or `README.md`. The
+/// runs this file on any commit touching `Cargo.toml` or `docs/UPSTREAM_RESULTS.md`. The
 /// one-computer table must come from one of the two newest release checks not
 /// skipped by a marker (`examples/readme_speeds.py` writes it from the gate's
 /// own records), no row may cite a version that was never released, and
@@ -7052,7 +7053,8 @@ fn readme_speed_problems(
 #[test]
 fn the_readme_speeds_are_reviewed_at_every_release() {
     let root = repo_root();
-    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
+    let readme = std::fs::read_to_string(root.join("docs/UPSTREAM_RESULTS.md"))
+        .expect("docs/UPSTREAM_RESULTS.md");
     let changelog = std::fs::read_to_string(root.join("CHANGELOG.md")).expect("CHANGELOG.md");
     let cargo = std::fs::read_to_string(root.join("Cargo.toml")).expect("Cargo.toml");
     let released = changelog_releases(&changelog);
@@ -7226,7 +7228,8 @@ fn readme_claims_without_their_tables(readme: &str) -> Vec<String> {
         readme.find("<!-- speeds:end -->"),
     ) else {
         return vec![
-            "README.md has no `<!-- speeds:begin` … `<!-- speeds:end -->` section.".into(),
+            "docs/UPSTREAM_RESULTS.md has no `<!-- speeds:begin` … `<!-- speeds:end -->` section."
+                .into(),
         ];
     };
     let outside = format!("{}{}", &readme[..begin], &readme[end..]);
@@ -7236,7 +7239,7 @@ fn readme_claims_without_their_tables(readme: &str) -> Vec<String> {
         .filter(|(claim, table)| outside.contains(claim) && !inside.contains(table))
         .map(|(claim, table)| {
             format!(
-                "README.md says \"{claim}\" outside its speed section, but the speed section has no \
+                "docs/UPSTREAM_RESULTS.md says \"{claim}\" outside its speed section, but the speed section has no \
                  {table} table any more: measure it again on the current release, or take the claim \
                  out of the README's top."
             )
@@ -7246,7 +7249,8 @@ fn readme_claims_without_their_tables(readme: &str) -> Vec<String> {
 
 #[test]
 fn the_readmes_speed_claims_keep_their_tables() {
-    let readme = std::fs::read_to_string(repo_root().join("README.md")).expect("README.md");
+    let readme = std::fs::read_to_string(repo_root().join("docs/UPSTREAM_RESULTS.md"))
+        .expect("docs/UPSTREAM_RESULTS.md");
     let problems = readme_claims_without_their_tables(&readme);
     assert!(problems.is_empty(), "{}", problems.join("\n\n"));
 }
@@ -7294,7 +7298,7 @@ fn readme_headline_figures_not_in_the_speed_section(readme: &str) -> Vec<String>
         block("<!-- speeds:begin", "<!-- speeds:end -->"),
     ) else {
         return vec![
-            "README.md needs a `<!-- headline:begin` … `<!-- headline:end -->` block above its \
+            "docs/UPSTREAM_RESULTS.md needs a `<!-- headline:begin` … `<!-- headline:end -->` block above its \
              download links and a `<!-- speeds:begin` … `<!-- speeds:end -->` section."
                 .into(),
         ];
@@ -7310,7 +7314,7 @@ fn readme_headline_figures_not_in_the_speed_section(readme: &str) -> Vec<String>
         .into_iter()
         .map(|figure| {
             format!(
-                "README.md's headline says {figure}, which its speed section does not show: \
+                "docs/UPSTREAM_RESULTS.md's headline says {figure}, which its speed section does not show: \
                  quote a figure the section's tables or their sentences give, or take it out \
                  of the headline."
             )
@@ -7350,7 +7354,8 @@ fn readme_figures(text: &str) -> Vec<String> {
 
 #[test]
 fn the_readme_headline_figures_come_from_its_speed_section() {
-    let readme = std::fs::read_to_string(repo_root().join("README.md")).expect("README.md");
+    let readme = std::fs::read_to_string(repo_root().join("docs/UPSTREAM_RESULTS.md"))
+        .expect("docs/UPSTREAM_RESULTS.md");
     let problems = readme_headline_figures_not_in_the_speed_section(&readme);
     assert!(problems.is_empty(), "{}", problems.join("\n\n"));
 }
