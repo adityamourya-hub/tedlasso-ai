@@ -1,0 +1,174 @@
+# ============================================================================
+# SwarmLLM — CUDA GPU-accelerated Docker Image
+# ============================================================================
+# Build:  docker build -f Dockerfile.cuda -t swarmllm:cuda .
+# Run:    docker run --gpus all -p 8800:8800 -p 8810:8810 swarmllm:cuda
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# Stage 1: Builder (CUDA dev image + Rust toolchain)
+# ---------------------------------------------------------------------------
+# R138 (closes R103 deferral): pin base images by digest. Re-capture with
+# `docker buildx imagetools inspect nvidia/cuda:12.4.0-devel-ubuntu22.04`
+# when bumping the tag.
+FROM nvidia/cuda:12.4.0-devel-ubuntu22.04@sha256:28326fefd36d43ecf82447e9ca1175db639b931e234019b2807f35a0d1551656 AS builder
+
+# Prevent interactive prompts during package installation
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install system dependencies + Rust toolchain
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    build-essential \
+    libssl-dev \
+    pkg-config \
+    libclang-dev \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Rust via rustup
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --default-toolchain 1.94.0
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+# Override the workspace's `.cargo/config.toml` `target-cpu=native` so the
+# image is portable across CPUs other than the build runner. Without this
+# the binary SIGILLs on machines whose microarchitecture differs from the
+# CI runner that built the image. See gotcha #39 in memory/MEMORY.md.
+#
+# x86-64-v3 (AVX2), the same target as release.yml's `Linux x86_64 CUDA`
+# asset — NOT an empty RUSTFLAGS, which is what this line was until
+# 2026-09-24. candle compiles its quantized CPU kernels only under
+# `target_feature = "avx2"`, and a GPU node runs them whenever a model or a
+# range of layers is placed on the processor (a card too small for it, or
+# `gpu_layers = 0`): the empty target made every such matmul a scalar
+# fallback, 2.8-3.7x slower per generated word and 7-8.7x on the prompt
+# (examples/qmatmul_bench). No baseline build here, for the reason release.yml
+# publishes no `-cuda-baseline`: a pre-2013 processor beside a card this image
+# supports is vanishingly rare. Guarded by
+# `every_docker_image_builds_the_release_cpu_target`.
+ENV RUSTFLAGS="-C target-cpu=x86-64-v3"
+
+WORKDIR /build
+
+# CUDA libraries live under /usr/local/cuda-12.4/lib64 in the
+# nvidia/cuda:12.4.0-devel base image. The build's final link step
+# needs `-lcuda` + `-lcudart` (emitted by candle-kernels' build.rs).
+# `LIBRARY_PATH` is what gcc/lld read at link time to resolve `-l…`
+# flags; `LD_LIBRARY_PATH` is for runtime and not what failed here.
+# Without this the link errors with
+#   rust-lld: error: unable to find library -lcudart
+# Pinned alongside CUDA_PATH so a CUDA version bump only requires
+# touching these two lines.
+ENV CUDA_PATH=/usr/local/cuda
+ENV LIBRARY_PATH=/usr/local/cuda/lib64:${LIBRARY_PATH}
+
+# `candle-kernels` build.rs runs `nvidia-smi` to autodetect the GPU
+# compute capability when building. Docker BuildKit cannot pass GPU
+# devices through to `docker build` (GPUs only attach at `docker run
+# --gpus all`), so the autodetect fails with:
+#   ComputeCapDetectionFailed("Failed to run nvidia-smi: No such file…")
+# Pin compute-cap to 80 (Ampere — RTX 30-series and up) so nvcc emits PTX
+# targeting that arch. The kernels are PTX, which the driver JIT-compiles at
+# runtime to the user's actual GPU, so this is a *floor*: every card at or
+# above sm_80 is covered, including Blackwell (RTX 50) via forward-compat JIT
+# — the build toolkit version is irrelevant to which GPUs it runs on, which
+# is why this image stays on the 12.4 base. It MUST equal release.yml's pin
+# and `daemon::gpu_support::MIN_COMPUTE_CAP` (8.0 since 2026-08-07: an older
+# card is sent to the processor at startup whatever this image was built
+# for), checked by `compute_cap_matches_release_workflow`. At 75 it built
+# kernels no card would ever be given, and v0.3.249's image failed on an
+# sm_80 intrinsic the release binaries compiled fine.
+ENV CUDA_COMPUTE_CAP=80
+
+# Cache dependency compilation
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY vendor/ vendor/
+# `kernels/` is BUILD INPUT, not source: build.rs runs `nvcc --ptx` over it
+# whenever `candle-cuda` is on, which is both `cargo build` lines below. It
+# has to land before the dependency-cache pass, not with `src/`, because that
+# pass runs build.rs too — and that pass swallows its errors (`|| true`), so a
+# missing kernel would first surface as a failure of the real build at the end.
+COPY kernels/ kernels/
+COPY crates/swarmllm-frontend/Cargo.toml crates/swarmllm-frontend/Cargo.toml
+COPY crates/swarmllm-types/Cargo.toml crates/swarmllm-types/Cargo.toml
+
+# Create dummy sources for dependency caching
+RUN mkdir -p src crates/swarmllm-frontend/src crates/swarmllm-types/src && \
+    echo 'fn main() { println!("dummy"); }' > src/main.rs && \
+    echo '' > src/lib.rs && \
+    echo '' > crates/swarmllm-frontend/src/lib.rs && \
+    echo '' > crates/swarmllm-types/src/lib.rs && \
+    cargo build --release --features candle-cuda 2>/dev/null || true && \
+    rm -rf src crates/swarmllm-frontend/src crates/swarmllm-types/src
+
+# Copy full source and build with CUDA support
+# `release_pubkey.txt` is SOURCE even though it is not under src/: the lib
+# pulls it in with `include_str!`. Same line exists in `Dockerfile`; the
+# guard now checks EVERY Dockerfile, because fixing only one is how the
+# CUDA image failed after the CPU image was repaired.
+COPY release_pubkey.txt ./
+COPY src/ src/
+COPY crates/ crates/
+COPY frontend/ frontend/
+COPY config/ config/
+RUN cargo build --release --features candle-cuda
+
+# ---------------------------------------------------------------------------
+# Stage 2: Runtime (CUDA runtime image)
+# ---------------------------------------------------------------------------
+# R138 (closes R103 deferral): digest-pinned. Re-capture with
+# `docker buildx imagetools inspect nvidia/cuda:12.4.0-runtime-ubuntu22.04`.
+FROM nvidia/cuda:12.4.0-runtime-ubuntu22.04@sha256:af8bd179ed3bf69d4b63b19a763662a6141f0f62ef099283f68d0b14b4bab0e3
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install only runtime dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libssl3 \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root user
+RUN useradd --create-home --shell /bin/bash swarmllm
+
+# Copy binary from builder (already stripped via profile.release.strip = true)
+COPY --from=builder /build/target/release/swarmllm /usr/local/bin/swarmllm
+COPY config/default.toml /etc/swarmllm/default.toml
+
+# Create data directory and set ownership
+RUN mkdir -p /data && chown swarmllm:swarmllm /data
+
+# NVIDIA runtime configuration — expose all GPUs
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+# Environment configuration
+ENV SWARMLLM_NODE_DATA_DIR=/data
+ENV SWARMLLM_NODE_LISTEN_PORT=8800
+ENV SWARMLLM_LOGGING_LEVEL=info
+# Only these named variables are read (src/config/mod.rs); SWARMLLM_<SECTION>_<KEY>
+# is NOT a generic override. Set anything else in /data/config.toml.
+
+# Expose ports:
+#   8800/tcp  — HTTP API + admin dashboard
+#   8810/tcp  — P2P (Noise+Yamux, primary transport)
+#   8800/udp  — P2P (QUIC, optional)
+# Proves to the official MCP Registry that this image is the server named in
+# server.json (its OCI ownership check): .github/workflows/mcp-registry.yml.
+LABEL io.modelcontextprotocol.server.name="io.github.enapt/swarmllm"
+EXPOSE 8800/tcp 8810/tcp 8800/udp
+
+# Persistent data volume
+VOLUME /data
+
+# Health check against the readiness probe (no auth required)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:8800/health/ready || exit 1
+
+USER swarmllm
+WORKDIR /data
+
+ENTRYPOINT ["swarmllm"]
+CMD ["run"]

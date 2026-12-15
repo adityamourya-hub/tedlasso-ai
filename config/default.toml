@@ -1,0 +1,191 @@
+# SwarmLLM configuration TEMPLATE.
+#
+# On a packaged install this file lives at /etc/swarmllm/default.toml and is
+# copied to the node's data directory (/var/lib/swarmllm/config.toml) the first
+# time the package is installed. The daemon reads the DATA-DIRECTORY copy, and
+# the dashboard writes it — so once a node has started, edit that file (or use
+# the dashboard) rather than this one. Editing this file afterwards has no
+# effect on a node that is already set up.
+
+[node]
+# data_dir = "~/.local/share/swarmllm"    # Platform default
+listen_port = 8800
+contribution = "minimal"       # "minimal", "moderate", "maximum" — change in dashboard.
+                               # Governs how much of your VRAM/disk this node commits to
+                               # hosting models for the swarm. Higher = more models kept ready
+                               # to serve. Loaded models stay resident in VRAM to serve peers;
+                               # see [auto_manage] idle_unload_secs to reclaim idle VRAM.
+
+[resources]
+max_gpu_vram_mb = 0            # 0 = auto: the card's size minus what other programs use, minus a margin
+                               # set by [node] contribution (10% / 7% / 5%, kept within 512 MB-2 GB)
+max_ram_mb = 0                 # 0 = auto, set by [node] contribution: at minimal ~31% of RAM when the
+                               # card runs the models, 50% on a CPU-only node (up to 50% / 80% at maximum)
+max_disk_mb = 50000            # 50GB for model storage
+max_bandwidth_mbps = 0         # UPLOAD cap for SERVING MODEL PIECES to other nodes, and
+                               # nothing else: inference traffic and the gossip that keeps
+                               # this node connected are not throttled by it. 0 = auto from
+                               # [node] contribution (10/50/unlimited Mbps); 1 is read as 0 (up to
+                               # 0.3.230 Settings stored 1 for "Unlimited"). `swarmllm status`
+                               # reports what this node is actually sending and receiving.
+max_cpu_threads = 0            # 0 = auto from [node] contribution (half / three-quarters / all
+                               # PHYSICAL cores). More threads than physical cores makes
+                               # inference slower, not faster — it is memory-bound.
+
+[network]
+# Bootstrap peers: one or more publicly-reachable "anchor" nodes new nodes
+# dial on startup to join the network before decentralized discovery kicks in.
+# Defaults to the project's built-in anchor, so a fresh install joins the public
+# swarm with no configuration. To seed your own network instead, list your
+# anchor's multiaddr(s) (see docs/NETWORKING.md):
+#   bootstrap_peers = ["/dns4/anchor.example.net/tcp/8810/p2p/12D3KooW...your-anchor-peer-id..."]
+# An empty list is treated as "not configured" and falls back to the built-ins.
+# To genuinely run with none — a private or air-gapped swarm — say so:
+#   disable_default_bootstrap = true
+enable_relay = true
+enable_relay_client = true
+# Pass traffic between other computers that cannot reach each other directly.
+# Both are in the dashboard: Settings → Advanced Settings.
+# relay_forwarding_auto = true     # once this computer is reachable from the internet, and
+                                   # before that for a computer on your own network (or a
+                                   # private one such as Tailscale) that reaches the swarm
+                                   # only through this one; not while metered
+# relay_forwarding = false         # always, for any computer, reachable or not, metered or not
+# Ceiling on simultaneous peer connections. Left unset it follows
+# [node] contribution — minimal 150, moderate 300, maximum 500. Set a number
+# to override that in either direction.
+# max_peers = 150
+enable_mdns = true                 # LAN discovery via mDNS (finds peers on same network)
+enable_autonat = true              # NAT detection (set false on WSL2 to prevent connection races)
+enable_dcutr = true                # Hole punching (set false on WSL2 to prevent connection races)
+enable_upnp = true                 # UPnP/IGD gateway port-mapping — auto-opens the P2P port on a
+                                   # cooperative home router for zero-config internet reachability
+                                   # (set false on WSL2; inert behind CGNAT / non-UPnP routers)
+# external_addresses = ["/dns4/anchor.example.net/tcp/8810", "/dns4/anchor.example.net/udp/8800/quic-v1"]
+                                   # Declare how THIS node is reachable from the internet (port-forwarded
+                                   # box, VPS, or dyndns anchor). Omit the trailing /p2p — the daemon
+                                   # appends its own. List both transports (TCP + QUIC) to advertise a
+                                   # readable name on each. A single string also works:
+                                   #   external_address = "/ip4/203.0.113.5/tcp/8810"
+                                   # Flows into identify, the DHT, and every invite code this node mints.
+enable_encryption = true           # Encrypts tensor forwards in transit. Not end-to-end: the node computing a segment decrypts what it computes on.
+                                   # Speculative and guess-check forwards are
+                                   # sealed the same way. A whole-model hand-off
+                                   # sends no tensors: its request travels inside
+                                   # the connection's own transport encryption
+                                   # (Noise on TCP, TLS on QUIC), like every
+                                   # other message.
+enable_quic = true                 # QUIC transport (set false on WSL2 — QUIC wins connection race over TCP)
+# listen_address = "0.0.0.0"      # Bind address for P2P (set "127.0.0.1" on WSL2)
+# Put this node on its own announcement channels, separate from the public
+# swarm (default: "swarmllm-mainnet-v1").
+# NOT an isolation boundary on its own: which nodes hold which shards is also
+# learned through the shared DHT, so a node can still send work outside the
+# group. To keep work in, use a pool with private mode and
+# [pool] private_mode_allow_lan = false.
+# gossip_network_id = "my-private-net"
+
+[inference]
+default_model = ""             # Empty = first available
+session_timeout_seconds = 600
+max_concurrent_requests = 10
+# model_path = "/path/to/model.gguf"  # Uncomment and set to load a model
+gpu_layers = -1                # -1 = auto (use the GPU when one is available), 0 = CPU only.
+                               # The split engine places a worker's whole layer window on one device,
+                               # so a positive value means the same as -1; use shard windows to bound VRAM.
+# max_batch_size = 8           # requests run through the model together (default 8; 1 = no batching).
+                               # Left unset so the compiled default applies: this file is copied into a
+                               # new .deb install's config.toml, and a value here would pin it there.
+batch_timeout_ms = 50          # Ms to wait for more requests before dispatching a partial batch (0 = immediate)
+privacy_mode = false           # When true, user prompts are NOT written to disk (KV-cache sessions stay in-memory only)
+# local_embedding_privacy = false  # Embed tokens locally before sending to first segment (remote never sees raw tokens)
+# encrypted_pipeline = false   # Force first+last segment local (boomerang). No remote sees the prompt text or sampled tokens, but remotes still see intermediate activations in plaintext, which are partly invertible to text. Adds ~1 RTT/token. Per-model override via API.
+# tensor_parallel = false      # Split single layers across LAN peers with per-layer AllReduce. OFF by default:
+                               # over Ethernet the 2 round trips per layer cost more than the compute they split,
+                               # and SwarmLLM's default pipeline parallelism moves one activation per SEGMENT instead.
+                               # Only worth enabling for a large model on a very fast LAN, after measuring.
+# tp_max_latency_ms = 5        # Max peer RTT to admit into a tensor-parallel group (only used when tensor_parallel = true)
+# share_prefix_cache_with_peers = false
+                               # Offer this node's prompt prefix cache to other nodes. OFF by default.
+                               # Turning it on publishes, to the whole swarm, hashes chained over the
+                               # token blocks of every prompt this node caches — a hash of a prompt is a
+                               # commitment to it, so a guessed system prompt can be confirmed against it
+                               # — and serves the prompt's own token IDs, plus its key/value cache, to any
+                               # peer that asks for a block it announced. Worth enabling across machines
+                               # you control, where several nodes share a system prompt. Your own local
+                               # prefix cache is unaffected either way and stays on.
+
+[logging]
+level = "info"                 # trace, debug, info, warn, error
+format = "pretty"              # "pretty" or "json"
+
+[ui]
+open_browser_on_start = true   # Open browser to dashboard/setup on launch (not after an update, nor beside an open one)
+
+[updates]
+# Left commented so the built-in defaults apply. The .deb/.rpm install copies
+# this file in as the live config, and the "6" that used to be set here quietly
+# made packaged installs check every six hours instead of every hour.
+# mode = "install"               # off | notify | download | install (default: install —
+                                 # only signed releases, and only once the node is idle)
+# check_interval_hours = 1       # How often to check GitHub (default: 1)
+# include_prereleases = true     # Every release so far is tagged -alpha (default: true)
+
+[api]
+# api_key = ""                   # Bearer token for API auth. Empty = auto-generate on first run.
+# rate_limit_rpm = 60            # Max requests/min for /v1/ and /api/chat endpoints (default: 60)
+# rate_limit_admin_rpm = 200     # Max requests/min for /api/admin/ endpoints (default: 200)
+# Which networks the dashboard is handed its access key on automatically.
+# Anywhere else it still works — the page asks you to paste the key once.
+# dashboard_trust_overlay = true # Trust Tailscale-style overlays (100.64.0.0/10,
+                                 # fd7a:115c:a1e0::/48), but only when THIS node is on
+                                 # one too. Set false if you share your tailnet with
+                                 # people you would not give admin access to.
+# dashboard_trust_lan = false    # Trust any private/LAN address. Off by default: a LAN
+                                 # is not an authenticated boundary. Turn on if you reach
+                                 # this node through a Tailscale subnet router or a
+                                 # container, where requests arrive from the router's
+                                 # address rather than your device's.
+
+[auto_manage]
+# enabled = true               # Auto-acquire shards from peers and HuggingFace (default: on)
+# max_storage_mb = 0           # 0 = a share of max_disk_mb by contribution level:
+                               # 25% minimal, 50% moderate, 75% maximum. A value set
+                               # here is honoured as written, up to max_disk_mb.
+# interval_minutes = 5         # How often to check for new shards to download
+# default_model_shard_cap = 0  # 0 = unlimited. Stops auto-manage acquiring MORE than this many
+                               # shards of any ONE model — it never removes shards already held,
+                               # so setting it on a node that already has a model in full does
+                               # nothing. To shrink an existing footprint, delete the shards.
+# max_concurrent_downloads = 3 # Max simultaneous shard downloads
+# prune_enabled = true         # Auto-prune over-replicated shards (default: on)
+# min_replicas = 2             # Minimum shard replicas to maintain across network
+# prune_cooldown_secs = 300    # Seconds between prune actions on the same model
+# max_holder_load_for_prune = 3 # Block pruning if remaining holders avg load exceeds this
+# idle_unload_secs = 300       # Free a loaded model's GPU memory after this many seconds with
+                               # NO local requests AND low network demand. Shards stay on disk;
+                               # the model reloads (cold start) on the next request, and your
+                               # holder status is unchanged. So VRAM follows real demand instead
+                               # of staying pinned. 0 = never idle-unload (keep models resident
+                               # until VRAM pressure forces eviction). Deliberately-held models
+                               # are never idle-unloaded: reference/test models (`get-model`),
+                               # pinned/locked models, and encrypted-pipeline models.
+#
+# VRAM pressure eviction (automatic, not configurable): above 70% VRAM the daemon
+# narrows loaded models to fewer shards to free space; above 95% it fully unloads a
+# model. Both keep shards on disk. idle_unload_secs above is the demand-driven path
+# that reclaims VRAM *before* pressure is reached.
+
+[pool]
+# Device Pools ("My Devices"): Link your personal machines so credits combine.
+max_pool_size = 10             # Maximum devices per pool (personal devices only)
+invitation_ttl_hours = 24      # How long an invite code stays valid
+rate_limit_per_hour = 10       # Max pool operations per hour
+gossip_interval_secs = 600     # How often to gossip pool state (10 min)
+# Credit rates: [pool.credit_rates] — see docs for per-pool overrides
+
+# Private Mode: restrict YOUR inference requests to pool devices only.
+# Your nodes still contribute to the swarm (serve others, seed shards, earn credits).
+# private_mode = false           # Toggle via dashboard or API (persisted to DB)
+# private_mode_allow_lan = true  # Also allow LAN peers (mDNS-discovered) when private
+# offline_mode = false           # Air-gapped: no bootstrap, no HF downloads, mDNS only

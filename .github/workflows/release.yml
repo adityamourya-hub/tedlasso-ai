@@ -1,0 +1,803 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # Re-run a tag's release by hand. A tag push is a one-shot trigger: when a job
+  # fails for a reason that has nothing to do with the code — on 2026-08-06 the
+  # runner could not resolve action downloads, "Internal Server Error" — GitHub
+  # will not re-run the workflow, and the only other way back is to delete and
+  # re-push the tag, which rewrites history in front of users for an
+  # infrastructure blip. Dispatching against the tag ref rebuilds it cleanly.
+  #
+  # `github.ref_name` is the tag name under both triggers, so every step that
+  # derives the version from it works unchanged.
+  workflow_dispatch:
+
+# One release at a time for a given tag. Both triggers can fire for the same
+# tag — a tag push, and the `workflow_dispatch` that exists to rebuild it — and
+# two runs uploading assets to one draft with `--clobber` would race over the
+# same names. `cancel-in-progress` is deliberately FALSE: a half-cancelled
+# release is worse than a queued one.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  # Needed by the `prune-caches` job below to delete tag-scoped caches.
+  actions: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Override `.cargo/config.toml`'s `target-cpu=native`. Runner CPU features
+  # drift from default target baselines and trip feature-detection asserts
+  # in deps (e.g. `ring` 0.17.14 on aarch64-apple-darwin). Release binaries
+  # must be portable regardless, so always compile to the default target.
+  RUSTFLAGS: ""
+  # Opt in to Node.js 24 for JS-based actions (checkout, softprops/gh-release,
+  # ...) ahead of the June 2026 deprecation cutoff. Silences Node 20 warnings.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  # Pre-create the draft release so each build job can attach assets to it
+  # directly via `gh release upload`, bypassing actions/upload-artifact
+  # (which shares the Actions storage quota). Release assets are stored
+  # against the repo's release storage quota instead, which is not the
+  # same pool that artifact storage saturates.
+  create-release:
+    name: Create draft release
+    # GitHub's default is 360 min. Measured 2026-09-11: critical path 16.7 min with
+    # a warm cache, and a COLD flash-attn cell is ~56 min — so `build` is sized for
+    # the cold case with room to spare, not for the warm one.
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create or reuse draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          # Build jobs upload with --clobber, so an existing release is fine.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists — build jobs will append/clobber assets"
+          else
+            # Deliberately NOT marking alpha tags as prereleases.
+            #
+            # Every release this project ships is tagged `-alpha`, so doing so
+            # marked EVERY release a prerelease — and GitHub's
+            # `/releases/latest` skips those. That endpoint is what nodes older
+            # than v0.3.44 poll, so they would see nothing at all and strand on
+            # whatever they were running. It also leaves the newest release
+            # unlabelled as "Latest" for anyone browsing.
+            #
+            # Every release from v0.3.62 to v0.3.68 was flipped back to
+            # non-prerelease by hand afterwards, which is a manual step that
+            # will eventually be forgotten. The convention IS non-prerelease, so
+            # the automation should match it.
+            PRERELEASE=
+            # Use this version's CHANGELOG section as the release body. Without
+            # it the release carries only GitHub's auto-generated commit list,
+            # so the people deciding whether to update — including everyone
+            # reading the Discord feed — see a compare link and nothing about
+            # what changed or whether it affects them (reported 2026-07-28).
+            VERSION="${TAG#v}"
+            NOTES_FILE=$(mktemp)
+            awk -v ver="$VERSION" '
+              $0 ~ "^## \\[" ver "\\]" { found = 1; next }
+              found && /^## \[/        { exit }
+              found                    { print }
+            ' CHANGELOG.md > "$NOTES_FILE"
+
+            if [ -s "$NOTES_FILE" ]; then
+              # The previous published tag, so the compare link actually
+              # compares something. It was `compare/...$TAG` with nothing before
+              # the `...` — a dead link in every release body and in every
+              # update notification a node shows (found 2026-08-15 by reading
+              # what an out-of-date node is told).
+              #
+              # Taken from the releases API rather than `git describe`, because
+              # `actions/checkout` is shallow here and has no tag history. It is
+              # positional, not "newest that isn't me": on a re-run for an older
+              # tag the newest release IS newer, and naming it would invert the
+              # comparison.
+              PREV_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+                --jq "[.[] | select(.draft==false) | .tag_name] as \$t | (\$t | index(\"$TAG\")) as \$i | if \$i == null then (\$t[0] // \"\") else (\$t[\$i+1] // \"\") end" \
+                2>/dev/null || echo "")
+              if [ -n "$PREV_TAG" ]; then
+                printf '\n---\n\nFull commit list: https://github.com/%s/compare/%s...%s\n' \
+                  "$GITHUB_REPOSITORY" "$PREV_TAG" "$TAG" >> "$NOTES_FILE"
+              else
+                # First release, or the list could not be read: link the commits
+                # for this tag rather than emit a comparison against nothing.
+                printf '\n---\n\nCommits: https://github.com/%s/commits/%s\n' \
+                  "$GITHUB_REPOSITORY" "$TAG" >> "$NOTES_FILE"
+              fi
+              # shellcheck disable=SC2086 # $PRERELEASE is a FLAG or empty, and
+              # quoting it would pass an empty argument to gh. The word
+              # splitting is the point.
+              gh release create "$TAG" \
+                --draft \
+                --title "$TAG" \
+                --notes-file "$NOTES_FILE" \
+                $PRERELEASE
+            else
+              echo "No CHANGELOG section for $VERSION — falling back to generated notes"
+              # shellcheck disable=SC2086 # see above: a flag or nothing.
+              gh release create "$TAG" \
+                --draft \
+                --title "$TAG" \
+                --generate-notes \
+                $PRERELEASE
+            fi
+          fi
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: create-release
+    timeout-minutes: 150
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pinned to ubuntu-22.04 (glibc 2.35), NOT ubuntu-latest. A glibc
+          # binary requires the runtime glibc to be at least as new as the one
+          # it was built against, and `ubuntu-latest` is now 24.04 (glibc 2.39).
+          # A 2.39-linked binary refuses to start on anything older — Debian 12
+          # ships 2.36, so the prebuilt CPU binary failed there and users had to
+          # compile from source (external report, 2026-07-23). 2.35 runs on
+          # Debian 12, Ubuntu 22.04+, and every current mainstream distro; 20.04
+          # (2.31) would reach further but GitHub is retiring that runner image.
+          # Keep in step with the CUDA entry below, which already pins 22.04.
+          - name: Linux x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: swarmllm
+            archive: swarmllm-linux-x86_64.tar.gz
+            bare_asset: swarmllm-linux-x86_64
+            # The same program as ONE double-clickable file (#538); see the
+            # "Build and upload the AppImage" step.
+            appimage: swarmllm-linux-x86_64.AppImage
+            features: ""
+            rustflags: "-C target-cpu=x86-64-v3"
+
+          # Processors older than AVX2 (pre-Haswell 2013 / pre-Excavator 2015)
+          # cannot execute the assets above and would die on their first
+          # instruction. These two are built with no raised baseline so those
+          # machines have something that runs. `update.rs::host_asset_name`
+          # sends them here, and SKIPS the update entirely rather than install
+          # an unrunnable binary if the asset is absent.
+          #
+          # There is deliberately no CUDA/GPU baseline: a pre-2013 processor
+          # paired with a modern GPU is vanishingly rare, and such a host stops
+          # updating with a message rather than being handed something broken.
+          - name: Linux x86_64 baseline
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: swarmllm
+            archive: swarmllm-linux-x86_64-baseline.tar.gz
+            bare_asset: swarmllm-linux-x86_64-baseline
+            features: ""
+
+          - name: Windows x86_64 baseline
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: swarmllm-windows-x86_64-baseline.zip
+            bare_asset: swarmllm-windows-x86_64-baseline.exe
+            features: ""
+            windows: true
+
+          - name: Linux x86_64 CUDA
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: swarmllm
+            archive: swarmllm-linux-x86_64-cuda.tar.gz
+            bare_asset: swarmllm-linux-x86_64-cuda
+            appimage: swarmllm-linux-x86_64-cuda.AppImage
+            features: "--features cuda"
+            rustflags: "-C target-cpu=x86-64-v3"
+            cuda_linux: true
+
+          - name: macOS aarch64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            binary: swarmllm
+            archive: swarmllm-macos-aarch64.tar.gz
+            bare_asset: swarmllm-macos-aarch64
+            features: ""
+
+          # Intel Macs (#557). Without this cell an Intel Mac ran a build from
+          # source whose updater found no asset, so it could never update, and two
+          # releases behind is a lost connection (`SharedState::cut_off_for`): the
+          # first one in the swarm (2026-12-06) would have been disconnected by
+          # the next release. Built NATIVELY on GitHub's last Intel image, so the
+          # step after the build can start what it built — the only Intel Mac this
+          # project can test on. x86-64-v3 like every other x86 asset: candle's
+          # quantized processor kernels pick AVX2 at COMPILE time. No `-baseline`
+          # sibling: an Intel Mac without AVX2 predates 2013, and its updater says
+          # "no download for this type of computer" rather than install anything.
+          # Prior art: GitHub retired macos-13 (Intel) in Dec 2025 and keeps
+          # `macos-15-intel` until fall 2027 (changelog 2025-09-19); CPython moved
+          # Intel Macs to tier 2 and OpenJDK dropped its macOS x64 Actions build
+          # for the same reason. When this image goes: cross-compile on the Apple
+          # Silicon runner (`--target x86_64-apple-darwin`, no native start) or end
+          # the build.
+          - name: macOS x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: swarmllm
+            archive: swarmllm-macos-x86_64.tar.gz
+            bare_asset: swarmllm-macos-x86_64
+            features: ""
+            rustflags: "-C target-cpu=x86-64-v3"
+
+          # Windows CPU: works on any Windows PC, no GPU drivers required.
+          # Pinned to windows-2022 (not windows-latest) to avoid monthly image
+          # MSVC toolchain churn breaking the build unexpectedly.
+          - name: Windows x86_64 CPU
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: swarmllm-windows-x86_64-cpu.zip
+            bare_asset: swarmllm-windows-x86_64.exe
+            features: ""
+            rustflags: "-C target-cpu=x86-64-v3"
+            windows: true
+
+          # Windows GPU: llama.cpp Vulkan (all GPU vendors, local inference) +
+          #              candle CUDA via dynamic-loading (NVIDIA, split inference).
+          # The archive bundles NVIDIA CUDA redist DLLs next to swarmllm-gpu.exe
+          # so end users need only the NVIDIA display driver (no CUDA Toolkit).
+          - name: Windows x86_64 GPU
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: swarmllm-windows-x86_64-gpu.zip
+            bare_asset: swarmllm-windows-x86_64-gpu.exe
+            # The same binary again under the name every Windows GPU build up to
+            # v0.3.216 asked for (#768: `windows-gpu` enables `candle-cuda`, and
+            # the updater tested CUDA first). Without it those nodes can never
+            # reach a build that asks correctly. Signed like any other asset
+            # (release_signed_assets.txt).
+            legacy_alias: swarmllm-windows-x86_64-cuda.exe
+            features: "--features windows-gpu"
+            rustflags: "-C target-cpu=x86-64-v3"
+            windows: true
+            windows_gpu: true
+            cuda_windows: true
+            vulkan: true
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: GPU build environment (toolchain + cache — single definition)
+        uses: ./.github/actions/gpu-build-env
+        with:
+          target: ${{ matrix.target }}
+          features: ${{ matrix.features }}
+          cuda-linux: ${{ matrix.cuda_linux || false }}
+          cuda-windows: ${{ matrix.cuda_windows || false }}
+          vulkan: ${{ matrix.vulkan || false }}
+      - name: Build release binary
+        run: cargo build --locked --release ${{ matrix.features }}
+        env:
+          # Overrides the workflow-level RUSTFLAGS: "" for the AVX2 variant
+          # only. Everything else keeps the portable baseline.
+          RUSTFLAGS: ${{ matrix.rustflags || '' }}
+          # candle floor. candle-kernels emits PTX for `compute_NN`; the driver
+          # JIT-compiles it to the user's actual GPU at runtime, so this is a
+          # *minimum* arch, and every GPU at or above it is covered — including
+          # newer ones (Ada, Hopper, Blackwell/RTX 50) via forward-compatible
+          # JIT.
+          #
+          # 80 (Ampere) is the floor, raised back from 75 (Turing) when
+          # flash-attention-2 was re-enabled in the `cuda` feature: every
+          # candle-flash-attn kernel source is `_sm80` and uses Ampere async
+          # copy, so 8.0 is FlashAttention's own hard requirement, not a
+          # preference. That is a deliberate trade — GTX 16-series and RTX
+          # 20-series lose the candle GPU path — taken because attention
+          # dominates both prefill and long-context decode.
+          #
+          # It is not a silent trade: a pre-Ampere card would otherwise start
+          # up, report "GPU detected", and then fail every request with a CUDA
+          # "no kernel image is available" error, because creating a context
+          # succeeds and only module load fails. `daemon::gpu_support` probes
+          # the capability at startup and routes those cards to the CPU with an
+          # explicit message instead.
+          #
+          # Must be set for any CUDA build — empty panics bindgen_cuda with
+          # `ParseIntError { kind: Empty }`.
+          CUDA_COMPUTE_CAP: ${{ (matrix.cuda_linux || matrix.cuda_windows) && '80' || '' }}
+          # llama.cpp CUDA backend (Linux `cuda` feature only — Windows GPU uses
+          # the Vulkan backend). Native SASS for Pascal→Blackwell + compute_120
+          # PTX so a future post-Blackwell card still runs via driver JIT. Native
+          # `120-real` needs CUDA 12.8 (nvcc ≥ 12.8 is the first to know sm_120);
+          # research shows the compute_90-PTX-JIT path is up to ~5× slower on the
+          # llama.cpp/cuBLAS Blackwell path, which native SASS avoids.
+          CMAKE_CUDA_ARCHITECTURES: ${{ matrix.cuda_linux && '61-real;75-real;80-real;86-real;89-real;90-real;120-real;120-virtual' || '' }}
+          # Machine code for RTX 50-series cards (12.0) in the vendored MoE and
+          # flash-attention libraries, beside the 80 floor's code and PTX (#326):
+          # with PTX alone such a card's driver compiled them for ~2 min before
+          # the first reply. Not MMQ (candle-kernels/build.rs says why). Linux
+          # only — the Windows and Docker builds use CUDA 12.4, which does not
+          # know sm_120. Must match the other workflow and the check step below
+          # (guard `extra_machine_code_is_built_the_same_way_everywhere`).
+          # Changing the list: bump `flash-attn-kernels-vN` in gpu-build-env.
+          SWARMLLM_CUDA_MACHINE_CODE_ALSO: ${{ matrix.cuda_linux && '120' || '' }}
+
+      - name: The kernel libraries carry RTX 50-series machine code (#326)
+        if: matrix.cuda_linux
+        run: bash examples/check_card_machine_code.sh
+        env:
+          CUDA_COMPUTE_CAP: ${{ (matrix.cuda_linux || matrix.cuda_windows) && '80' || '' }}
+          SWARMLLM_CUDA_MACHINE_CODE_ALSO: ${{ matrix.cuda_linux && '120' || '' }}
+
+      # A Mac binary is started on the runner that built it, before it is
+      # packaged (#557). Two checks no other step makes: the file is for the
+      # processor its asset name says (a runner label that came back with the
+      # other kind of Mac would publish an arm64 file as `-x86_64`), and it
+      # runs and names the version being released. A runner without AVX2 cannot
+      # run the x86-64-v3 file — that is said as a warning, not a failure, since
+      # the runner's processor is GitHub's choice, not the build's fault.
+      - name: The Mac binary starts on its own runner (#557)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/release/${{ matrix.binary }}"
+          echo "runner: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), $(uname -m)"
+          file "$BIN"
+          case "${{ matrix.target }}" in
+            x86_64-*) want_arch=x86_64 ;;
+            aarch64-*) want_arch=arm64 ;;
+            *) echo "::error::no Mach-O architecture known for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          lipo -archs "$BIN" | grep -qx "$want_arch" \
+            || { echo "::error::$BIN is $(lipo -archs "$BIN"), but this cell publishes it as ${{ matrix.target }}"; exit 1; }
+          if [ "$want_arch" = x86_64 ] && ! sysctl -n machdep.cpu.leaf7_features 2>/dev/null | grep -qw AVX2; then
+            echo "::warning::this runner has no AVX2, so the x86-64-v3 build was checked but not started"
+            exit 0
+          fi
+          out=$("$BIN" --version)
+          echo "$out"
+          case "$out" in
+            *"${GITHUB_REF_NAME#v}"*) ;;
+            *) echo "::error::--version says '$out', but this run releases ${GITHUB_REF_NAME}"; exit 1 ;;
+          esac
+
+      - name: Package archive (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la "target/release/${{ matrix.binary }}"
+          mkdir -p staging
+          cp "target/release/${{ matrix.binary }}" staging/
+          cp config/default.toml staging/
+          cp INSTALL.txt staging/
+          cp LICENSE-MIT LICENSE-APACHE staging/
+          ls -la staging/
+          tar -C staging -czf "${{ matrix.archive }}" .
+          ls -la "${{ matrix.archive }}"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Archive layout: one swarmllm.exe (the main binary for this variant)
+          # + config + docs. The GPU archive additionally bundles NVIDIA CUDA
+          # redist DLLs (see the cuda_windows block below). The launcher
+          # (swarmllm-launcher.exe) is reserved for the Windows installer
+          # which ships both CPU and GPU variants side-by-side — for a
+          # single-variant archive it is redundant.
+          New-Item -ItemType Directory -Force -Path staging
+          Copy-Item "target\release\swarmllm.exe" "staging\swarmllm.exe"
+          Copy-Item "config\default.toml" staging\
+          Copy-Item "INSTALL.txt" staging\
+          Copy-Item LICENSE-* staging\
+          # Windows GPU: bundle NVIDIA CUDA redist DLLs next to swarmllm-gpu.exe.
+          # cudarc uses LoadLibraryW at runtime (dynamic-loading feature) to
+          # find these — placing them in the same directory as the .exe lets
+          # Windows' standard DLL search path resolve them without requiring
+          # CUDA Toolkit installation on the end-user machine.
+          # See NOTICE-NVIDIA-CUDA.txt for CUDA EULA §2.6 redistribution notice.
+          if ("${{ matrix.windows_gpu }}" -eq "true") {
+            $cudaBin = "$env:CUDA_PATH\bin"
+            $dlls = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll",
+                     "curand64_*.dll", "nvrtc64_*.dll", "nvrtc-builtins64_*.dll")
+            foreach ($pat in $dlls) {
+              Get-ChildItem "$cudaBin\$pat" | ForEach-Object { Copy-Item $_.FullName staging\ }
+            }
+            Copy-Item "NOTICE-NVIDIA-CUDA.txt" staging\
+            Write-Host "Bundled CUDA redist DLLs:"
+            Get-ChildItem "staging\*.dll" | Select-Object Name, Length | Format-Table
+          }
+          Compress-Archive -Path staging\* -DestinationPath ${{ matrix.archive }}
+
+      - name: Upload archive to release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # GitHub's release-asset upload endpoint intermittently returns
+          # 5xx (observed 502 Bad Gateway on the v0.2.0-alpha third-attempt
+          # run for the Linux CUDA archive — the build succeeded, the
+          # upload flaked, and the whole release job got marked failed).
+          # `gh release upload` doesn't auto-retry 5xx, so wrap with three
+          # attempts at 15s/30s back-off.
+          for i in 1 2 3; do
+            if gh release upload "${GITHUB_REF_NAME}" "${{ matrix.archive }}" --clobber; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then
+              echo "Release upload failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "Upload attempt $i failed; retrying after $((i * 15))s" >&2
+            sleep $((i * 15))
+          done
+
+      # Bare-binary asset + SHA256 sidecar for in-app auto-update (src/update.rs).
+      # The asset name is `matrix.bare_asset` and MUST equal what
+      # `update.rs::update_asset_name()` builds for that variant:
+      #   linux/macos: swarmllm-{os}-{arch}{variant}
+      #   windows:     swarmllm-{os}-{arch}{variant}.exe
+      # where {variant} is "" for CPU, "-cuda" for --features cuda, and "-gpu"
+      # for --features windows-gpu. The `.sha256` sidecar is mandatory —
+      # update.rs rejects a download that has none.
+      #
+      # Every variant gets one, GPU included. Publishing only the CPU binaries
+      # did not mean "GPU users can't auto-update"; it meant a GPU node matched
+      # the same-(os, arch) CPU asset and quietly replaced its own GPU build
+      # with a CPU one.
+      - name: Publish bare binary + sha256 (Linux/macOS)
+        if: matrix.bare_asset != '' && runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BARE="${{ matrix.bare_asset }}"
+          cp "target/release/${{ matrix.binary }}" "$BARE"
+          shasum -a 256 "$BARE" > "${BARE}.sha256"
+          # See "Upload archive to release" for the retry rationale.
+          for i in 1 2 3; do
+            if gh release upload "${GITHUB_REF_NAME}" "$BARE" "${BARE}.sha256" --clobber; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            sleep $((i * 15))
+          done
+
+      # One file a Linux user marks executable and double-clicks (#538): the
+      # program above, the libraries a distribution may lack (OpenSSL 3,
+      # libgomp), a desktop entry and an icon. `packaging/appimage/build.sh`
+      # says what is bundled and why. Its name MUST equal what
+      # `update.rs::asset_name_for(.., Packaging::AppImage)` builds for this
+      # variant — `every_published_build_asks_for_its_own_asset` reads
+      # `matrix.appimage` — and it is signed like the bare binary
+      # (release_signed_assets.txt): a node started from it replaces the
+      # AppImage file itself.
+      - name: Build and upload the AppImage (Linux)
+        if: matrix.appimage
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          IMG="${{ matrix.appimage }}"
+          bash packaging/appimage/build.sh "target/release/${{ matrix.binary }}" "$IMG"
+          shasum -a 256 "$IMG" > "${IMG}.sha256"
+          # See "Upload archive to release" for the retry rationale.
+          for i in 1 2 3; do
+            if gh release upload "${GITHUB_REF_NAME}" "$IMG" "${IMG}.sha256" --clobber; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            sleep $((i * 15))
+          done
+
+      - name: Publish bare binary + sha256 (Windows)
+        if: matrix.bare_asset != '' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $bare = "${{ matrix.bare_asset }}"
+          Copy-Item "target\release\swarmllm.exe" $bare
+          # PowerShell Get-FileHash → "<hash>  <filename>" two-space delimiter
+          # matches the `shasum -a 256` format on Linux/macOS, which update.rs's
+          # checksum parser already handles via `split_whitespace().next()`.
+          $hash = (Get-FileHash $bare -Algorithm SHA256).Hash.ToLower()
+          "$hash  $bare" | Out-File -Encoding ascii -NoNewline "${bare}.sha256"
+          # See "Upload archive to release" for the retry rationale.
+          for ($i = 1; $i -le 3; $i++) {
+            gh release upload "${env:GITHUB_REF_NAME}" $bare "${bare}.sha256" --clobber
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 3) { exit 1 }
+            Start-Sleep -Seconds ($i * 15)
+          }
+          # The legacy name older builds of this variant ask for (#768): the
+          # same bytes, with a sidecar naming the alias, signed separately.
+          $alias = "${{ matrix.legacy_alias }}"
+          if ($alias -ne "") {
+            Copy-Item $bare $alias
+            "$hash  $alias" | Out-File -Encoding ascii -NoNewline "${alias}.sha256"
+            for ($i = 1; $i -le 3; $i++) {
+              gh release upload "${env:GITHUB_REF_NAME}" $alias "${alias}.sha256" --clobber
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($i -eq 3) { exit 1 }
+              Start-Sleep -Seconds ($i * 15)
+            }
+          }
+
+      # .deb package (Linux CPU only)
+      - name: Build and upload .deb
+        if: matrix.name == 'Linux x86_64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Retried, and a failure is REPORTED. This was
+          # `cargo install cargo-deb --locked 2>/dev/null || true`, which hid both the
+          # reason and the fact: on a network failure the next command died with
+          # "cargo-deb: command not found" and the real cause was in the discarded stderr.
+          # `|| true` is still needed for the already-installed case, so the check is
+          # on whether the binary EXISTS, not on the exit status.
+          for attempt in 1 2 3; do
+            cargo install cargo-deb --locked && break
+            if command -v cargo-deb >/dev/null 2>&1; then
+              echo "cargo-deb already present; install reported no work to do."
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "cargo install cargo-deb failed three times and cargo-deb is not on PATH." >&2
+              exit 1
+            fi
+            echo "cargo install cargo-deb failed (attempt $attempt) — retrying"
+            sleep $((attempt * 10))
+          done
+          cargo deb --no-build
+          # GITHUB_REF_NAME is "v0.1.0" but cargo-deb names the file
+          # "swarmllm_0.1.0_amd64.deb" (Debian policy disallows "v" in
+          # version strings). Strip the leading "v" so our upload name
+          # matches the produced artifact convention.
+          VERSION="${GITHUB_REF_NAME#v}"
+          DEB="swarmllm_${VERSION}_amd64.deb"
+          cp target/debian/*.deb "$DEB"
+          # Checksum sidecar, same form as the bare binaries'. Nothing in the
+          # updater consumes it — the .deb is installed by hand — but it is the
+          # install path for every Debian and Ubuntu user, and a package with no
+          # published digest cannot be verified by the person running it. It is
+          # one line to produce and its absence is only noticeable to someone who
+          # went looking, which is the wrong way round for a security control.
+          shasum -a 256 "$DEB" > "${DEB}.sha256"
+          # See "Upload archive to release" for the retry rationale.
+          for i in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" "$DEB" "${DEB}.sha256" --clobber; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            sleep $((i * 15))
+          done
+
+      # .rpm package (Linux CPU only)
+      - name: Build and upload .rpm
+        if: matrix.name == 'Linux x86_64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Retried, and a failure is REPORTED. This was
+          # `cargo install cargo-generate-rpm --locked 2>/dev/null || true`, which hid both the
+          # reason and the fact: on a network failure the next command died with
+          # "cargo-generate-rpm: command not found" and the real cause was in the discarded stderr.
+          # `|| true` is still needed for the already-installed case, so the check is
+          # on whether the binary EXISTS, not on the exit status.
+          for attempt in 1 2 3; do
+            cargo install cargo-generate-rpm --locked && break
+            if command -v cargo-generate-rpm >/dev/null 2>&1; then
+              echo "cargo-generate-rpm already present; install reported no work to do."
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "cargo install cargo-generate-rpm failed three times and cargo-generate-rpm is not on PATH." >&2
+              exit 1
+            fi
+            echo "cargo install cargo-generate-rpm failed (attempt $attempt) — retrying"
+            sleep $((attempt * 10))
+          done
+          # RPM Version fields disallow `-`, which Cargo's SemVer
+          # pre-release syntax uses (e.g. `0.2.0-alpha`). RPM convention
+          # uses `~` for prerelease markers (sorts BEFORE the
+          # corresponding release version: 0.2.0~alpha < 0.2.0). Map
+          # `-` → `~` for cargo-generate-rpm's --set-metadata override
+          # without touching Cargo.toml. Stable releases (`0.2.0`) are a
+          # no-op for the substitution.
+          #
+          # NOTE: do NOT use bash's `${var//-/~}` parameter expansion —
+          # the replacement string undergoes tilde expansion per the
+          # bash manual ("string undergoes tilde expansion ..."), so
+          # `~` becomes `$HOME` (`/home/runner` on the runner). A
+          # previous attempt produced `0.2.0/home/runneralpha`. sed is
+          # not subject to bash's tilde-expansion rule, so it's the
+          # safe substitution path here.
+          CARGO_VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          RPM_VERSION=$(printf '%s' "$CARGO_VERSION" | sed 's/-/~/g')
+          cargo generate-rpm --set-metadata "version = '${RPM_VERSION}'"
+          # Filename keeps the SemVer `-` form (tester-facing artefact
+          # name; matches the .deb / archive convention).
+          VERSION="${GITHUB_REF_NAME#v}"
+          RPM="swarmllm_${VERSION}.x86_64.rpm"
+          cp target/generate-rpm/*.rpm "$RPM"
+          # Checksum sidecar — see the .deb step for why.
+          shasum -a 256 "$RPM" > "${RPM}.sha256"
+          # See "Upload archive to release" for the retry rationale.
+          for i in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" "$RPM" "${RPM}.sha256" --clobber; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then exit 1; fi
+            sleep $((i * 15))
+          done
+
+  # Publish the draft release — only if at least one build succeeded. Uses
+  # `always() && !cancelled()` so a single-platform failure (e.g. macOS flake)
+  # doesn't block shipping the platforms that did build.
+  publish:
+    name: Publish release
+    needs: [create-release, build]
+    if: always() && !cancelled() && needs.create-release.result == 'success'
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      # Needed for `release_signed_assets.txt` below — the list of assets that
+      # must carry a signature. It is read from the repo rather than repeated
+      # here so the signer, this guard and the updater cannot drift apart.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Mark release as published
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          # `--repo` lets gh CLI skip `git remote get-url origin` lookup.
+          # Check for each platform's archive BY NAME, not by counting.
+          #
+          # A raw count cannot tell "every platform shipped" from "one platform
+          # shipped several files". v0.3.56-alpha published with 14 assets and
+          # NO Windows GPU binary at all: the Linux cells contribute .tar.gz +
+          # bare + .sha256 + .deb + .rpm between them, so the old `>= 5` was
+          # satisfied by the platforms that did build while a whole platform
+          # was missing. Windows GPU is the cell most likely to be the missing
+          # one — it has the most moving parts (CUDA, Vulkan, MSVC, CMake) —
+          # and its users are exactly those who cannot fall back to another
+          # asset.
+          EXPECTED=(
+            swarmllm-linux-x86_64.tar.gz
+            swarmllm-linux-x86_64-cuda.tar.gz
+            swarmllm-macos-aarch64.tar.gz
+            # An Intel Mac has no other download either, and a release without
+            # it leaves every Intel Mac where #557 found the first one: unable
+            # to update, and two releases later disconnected.
+            swarmllm-macos-x86_64.tar.gz
+            swarmllm-windows-x86_64-cpu.zip
+            swarmllm-windows-x86_64-gpu.zip
+            # The baseline builds are the ONLY thing a pre-AVX2 processor can
+            # run: every other asset is compiled for x86-64-v3 and dies on its
+            # first instruction there. They qualify under this guard's own test
+            # — "its users are exactly those who cannot fall back" — more
+            # strongly than anything else here, because for them there is no
+            # second choice at all. `update.rs::host_asset_name` skips the
+            # update when they are absent, so a release without them silently
+            # freezes every old-processor node at its current version.
+            swarmllm-linux-x86_64-baseline.tar.gz
+            swarmllm-windows-x86_64-baseline.zip
+          )
+          # Deliberately NOT listed: the bare binaries, the .deb, the .rpm and
+          # every `.sha256` sidecar. This guard's question is "did every
+          # platform ship", and each of those is produced by a cell whose
+          # archive IS listed, in a step running `set -euo pipefail` — so their
+          # absence implies a failed cell, which the archive entry already
+          # catches. Listing them would blur what the guard is asserting
+          # without adding coverage.
+          NAMES=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          MISSING=()
+          for want in "${EXPECTED[@]}"; do
+            grep -qxF "$want" <<<"$NAMES" || MISSING+=("$want")
+          done
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            echo "Refusing to publish $TAG — these platform archives are missing:"
+            printf '  %s\n' "${MISSING[@]}"
+            echo ""
+            echo "The release is left as a DRAFT on purpose. Publishing it would put an"
+            echo "incomplete release in front of users, and the auto-updater cannot fall"
+            echo "back to another platform's binary. Fix the failing build job and re-run,"
+            echo "or publish deliberately by hand if shipping without these is intended."
+            exit 1
+          fi
+          # Every asset the auto-updater can download must carry a detached
+          # signature over its `.sha256`, or nodes refuse to install it
+          # (audit item C1). CI cannot produce those: the key is offline, on
+          # the maintainer's machine, which is the entire point — a workflow
+          # able to sign is a workflow an attacker can sign with.
+          #
+          # So this job no longer publishes by itself. It establishes that the
+          # build is COMPLETE and then hands over: `examples/sign_release.sh`
+          # signs and un-drafts. A draft is the correct resting state for an
+          # unsigned release, not a failure, so this exits 0 either way.
+          UNSIGNED=()
+          while read -r asset; do
+            [ -n "$asset" ] || continue
+            grep -qxF "${asset}.sha256.minisig" <<<"$NAMES" || UNSIGNED+=("$asset")
+          done < <(grep -vE '^[[:space:]]*#|^[[:space:]]*$' release_signed_assets.txt)
+
+          if [ "${#UNSIGNED[@]}" -gt 0 ]; then
+            echo "$TAG is built and complete, and is staying a DRAFT until it is signed."
+            echo ""
+            echo "Unsigned so far:"
+            printf '  %s\n' "${UNSIGNED[@]}"
+            echo ""
+            echo "On the machine holding the release key:"
+            echo "    examples/sign_release.sh $TAG"
+            echo ""
+            echo "That signs each checksum file, uploads the signatures and publishes."
+            exit 0
+          fi
+
+          gh release edit "$TAG" --repo "$REPO" --draft=false
+          echo "Published $TAG with all $(wc -l <<<"$NAMES") asset(s), signatures present"
+
+  # Reclaim cache quota from tags that will never restore it again.
+  #
+  # A cache is scoped to the ref that created it, and GitHub will not serve a
+  # cache created for one tag to a run for a different tag. So every release
+  # leaves ~0.8 GB behind that is, by GitHub's own scoping rules, permanently
+  # unreachable — while the repository quota is a hard 10 GB that evicts
+  # least-recently-used entries once exceeded.
+  #
+  # Measured 2026-07-31: 3.22 GB of a 9.69 GB total — a third of the quota —
+  # was dead tag cache from four past releases, crowding out the live caches
+  # the builds actually restore. That is a direct cause of "why was this build
+  # cold": not compile cost, but eviction pressure from garbage.
+  #
+  # The CURRENT tag is deliberately kept. Re-running a release to fix one
+  # failed platform is precisely when a warm cache matters most, and that is
+  # not a hypothetical — v0.3.56-alpha needed exactly that.
+  prune-caches:
+    name: Prune caches from older tags
+    needs: publish
+    # Runs even if publish refused, so a failed release still tidies up.
+    if: always() && !cancelled()
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete tag-scoped caches from previous tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          KEEP: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo "Keeping caches for $KEEP; pruning other tag-scoped caches."
+          freed=0
+          while read -r id ref size; do
+            [ -z "${id:-}" ] && continue
+            case "$ref" in
+              *"refs/tags/$KEEP") echo "  keep  $ref"; continue ;;
+              *refs/tags/*) ;;
+              *) continue ;;
+            esac
+            if gh api -X DELETE "repos/$REPO/actions/caches/$id" >/dev/null 2>&1; then
+              echo "  prune $ref ($((size/1024/1024)) MiB)"
+              freed=$((freed + size))
+            fi
+          done < <(gh api "repos/$REPO/actions/caches?per_page=100" \
+                     --jq '.actions_caches[] | "\(.id) \(.ref) \(.size_in_bytes)"')
+          echo "Reclaimed $((freed/1024/1024)) MiB of cache quota."

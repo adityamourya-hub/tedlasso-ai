@@ -1,0 +1,2693 @@
+//! A block drafter (DFlash, #428): a small model trained beside its target
+//! that guesses a whole block of tokens in ONE forward.
+//!
+//! A chain drafter (a small model, the file's own guess head) makes one guess
+//! a forward, each reading its own output, so its guesses are kept less often
+//! the deeper they go and its time grows with their number. A block drafter
+//! reads the target's own hidden states — several of its layers' outputs at
+//! every committed position — and fills a block of mask tokens after the
+//! last token at once: one forward, every guess conditioned on what the
+//! target computed, and the check is the ordinary chain check
+//! (`model_worker::ngram_spec_round`). Its guesses are kept 5.4-5.8 a check
+//! at a block of 8 on Qwen3.5-9B (z-lab's card, greedy, maths and code).
+//!
+//! Prior art: DFlash (arXiv 2602.06036, z-lab), its reference
+//! `dflash/model.py` (github.com/z-lab/dflash, read at `95c8aeca`,
+//! 2026-08-18) and llama.cpp's `draft-dflash` (`src/models/dflash.cpp`,
+//! `common/speculative.cpp`, `conversion/qwen.py` `DFlashModel`, read at
+//! `~/llama.cpp-ref` `4b1a27f`). The shape, as both run it:
+//!
+//! - context rows: the target's outputs of layers `target_layer_ids`
+//!   (`hidden_states[id + 1]`; llama.cpp stores `id + 1` as
+//!   `dflash.target_layers` and reads the INPUT of that layer), concatenated
+//!   in that order, through `fc` and `hidden_norm` (`enc.output_norm`);
+//! - a block `[last token, mask × (B − 1)]` at the next positions, embedded
+//!   with the TARGET's token table;
+//! - each drafter layer: queries from the block alone; keys and values from
+//!   the context rows AND the block (the context rows are NOT normed by the
+//!   layer's input norm), `k_norm` on the keys, NEOX RoPE; the context rows'
+//!   keys and values stay in the drafter's cache, the block's are cut away
+//!   after the draft (z-lab's `_crop_to(start)`);
+//! - the output norm, then the TARGET's output head; row `i ≥ 1` guesses the
+//!   token AT position `start + i`.
+//!
+//! What a layer sees is the one place the two references part:
+//! llama.cpp attends both ways everywhere unless the file writes
+//! `dflash.attention.causal`; z-lab's reference, since its DFlash 2 commit
+//! (`c2394722`, 2026-08-17), makes a `sliding_attention` layer one-way when
+//! the config names no `is_causal` — and Qwen3.5-9B-DFlash's names none.
+//! [`attention_rule`] reads the file first, then takes z-lab's: on ONE fixed
+//! reply of Qwen3.5-9B (81 positions each, 2026-11-08) its drafter kept 6.47
+//! of 15 a block on code and 1.44 on a story, against 5.98 and 1.30 both
+//! ways (`a_block_drafters_acceptance_over_a_fixed_reply`).
+//!
+//! Ours differs in one place: the context rows of a long prompt are its last
+//! [`BLOCK_PROMPT_ROWS`] only (the references take every row), so a long
+//! agent prompt costs one bounded catch-up after the first token.
+//!
+//! **DFlash 2** (Qwen3.8-27B's drafter, 2026-11-22; llama.cpp
+//! `build_dflash2_conv` / `build_dflash2_selector` and `common/speculative.cpp`'s
+//! `is_dflash2` walk, read at `4b1a27f`) adds two things, both built here:
+//!
+//! - four dynamic convolutions a layer ([`DynamicConv`], [`convolve`]) over
+//!   the BLOCK's rows only — the attention's normed input and its output after
+//!   `wo`, the feed-forward's normed input and its output after `down` — each
+//!   row's taps the sublayer's `base` plus coefficients projected from that
+//!   row's normed input; the context rows are taken in exactly as DFlash 1's;
+//! - a selector ([`Selector`]): each guess is the candidate among its row's
+//!   `top_k` likeliest that scores best AFTER the guess before it (the
+//!   anchor, for the first) — its own score plus a low-rank pair score
+//!   between the two words, gated by the row. llama.cpp packs the whole
+//!   `k × k` lattice on the device and walks it greedily on the host; the
+//!   walk reads one predecessor a row, so here only that row of the lattice
+//!   is scored, on the host, from the two codebooks (kept as the file stores
+//!   them, in system memory: 135 MB at Q8_0 for a 248K vocabulary).
+
+use std::path::Path;
+
+use candle_core::quantized::gguf_file;
+use candle_core::{DType, Device, Tensor};
+use candle_nn::Module;
+
+use super::kv_cache::{KvStorage, LayerKv};
+use super::model::SplitModel;
+use super::QMatMul;
+use crate::error::SwarmError;
+use crate::inference::residual_norm::RmsNorm;
+
+/// The drafter's file, beside the model's parts in its directory.
+pub(crate) const BLOCK_DRAFTER_FILE: &str = "block_drafter.gguf";
+
+/// The most prompt positions the drafter takes in before its first block:
+/// the prompt's last ones (the head's [`super::MTP_PROMPT_ROWS`] reasoning;
+/// eight layers' rows are kept for each, so half as many).
+pub(crate) const BLOCK_PROMPT_ROWS: usize = 2_048;
+
+/// The most positions one request's drafter cache holds. Past it the drafter
+/// stops for that reply. Its whole cache at this length is charged when the
+/// drafter is attached ([`SplitModel::attach_block_drafter`]).
+pub(crate) const BLOCK_MOST_POSITIONS: usize = 8_192;
+
+/// The rows one draft reads: the context rows it takes in (`[1, n, hidden]`)
+/// and its block, the anchor and `guesses` masks — what `pace::CardStep`
+/// weighs it by (#146 (4)); a first draft after a long prompt reads many.
+fn rows_read(context: Option<&Tensor>, guesses: usize) -> usize {
+    context.map_or(0, |c| c.dim(1).unwrap_or(0)) + guesses + 1
+}
+
+/// Context rows taken in per forward when the drafter catches up.
+pub(crate) const BLOCK_CATCH_UP_CHUNK: usize = 512;
+
+/// What a drafter layer's block rows see of the block (the context rows are
+/// seen whole by every row, inside a sliding layer's window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttentionRule {
+    /// Every layer both ways — llama.cpp's default.
+    BothWays,
+    /// Sliding layers one way, full layers both ways — z-lab's reference
+    /// since 2026-08-17 for a config naming no `is_causal`, and ours.
+    SlidingOneWay,
+    /// Every layer one way — a file writing `dflash.attention.causal = true`.
+    OneWay,
+}
+
+/// The rule a drafter's layers attend by: the file's `dflash.attention.causal`
+/// where it writes one, else z-lab's (sliding layers one way) —
+/// `SWARMLLM_BLOCK_DRAFTER_CAUSAL=none` attends both ways as llama.cpp does,
+/// for A/B inside one binary.
+pub(crate) fn attention_rule(file_says: Option<bool>) -> AttentionRule {
+    match file_says {
+        Some(true) => AttentionRule::OneWay,
+        Some(false) => AttentionRule::BothWays,
+        None => match std::env::var("SWARMLLM_BLOCK_DRAFTER_CAUSAL").as_deref() {
+            Ok("none") => AttentionRule::BothWays,
+            _ => AttentionRule::SlidingOneWay,
+        },
+    }
+}
+
+/// `SWARMLLM_BLOCK_DRAFTER=0`: no block drafter is attached, for A/B inside
+/// one binary (a Qwen 3.5 file's own guess head guesses instead).
+pub(crate) fn block_drafter_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_BLOCK_DRAFTER").as_deref() != Ok("0"))
+}
+
+/// `SWARMLLM_DFLASH2_SELECTOR=0`: a DFlash 2 drafter guesses each row's
+/// likeliest word, as DFlash 1 does, instead of its selector's pick — the A/B
+/// that shows the selector (its codebooks read the right way round) keeps
+/// more guesses than the rows alone. Prior art: llama.cpp has no such switch
+/// (`common/speculative.cpp`: a file with `selector_top_k > 0` always walks
+/// the lattice), so this is our own measuring tool, never a setting.
+fn dflash2_selector_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_DFLASH2_SELECTOR").as_deref() != Ok("0"))
+}
+
+/// A drafter its card/processor split's card has no room for goes to system
+/// memory ([`drafter_home`], #451) — ON since measured (2026-11-14, Qwen3.5-9B
+/// at 25 of 32 layers on an RTX 3070, 12 runs a prompt: code 30.4 against 20.9
+/// tok/s at the median, prose and a story no slower). `SWARMLLM_BLOCK_DRAFTER_IN_RAM=0`
+/// leaves it off, for A/B inside one binary.
+fn block_drafter_in_system_memory_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_BLOCK_DRAFTER_IN_RAM").as_deref() != Ok("0"))
+}
+
+/// `SWARMLLM_BLOCK_DRAFTER=processor`: attach the drafter beside a whole
+/// model on the processor even where its own guess head guesses
+/// ([`SplitModel::head_guesses_better_here`]), for A/B inside one binary.
+pub(crate) fn block_drafter_on_the_processor_anyway() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_BLOCK_DRAFTER").as_deref() == Ok("processor"))
+}
+
+struct DrafterLayer {
+    attn_norm: RmsNorm,
+    wq: QMatMul,
+    wk: QMatMul,
+    wv: QMatMul,
+    wo: QMatMul,
+    q_norm: RmsNorm,
+    k_norm: RmsNorm,
+    ffn_norm: RmsNorm,
+    gate: QMatMul,
+    up: QMatMul,
+    down: QMatMul,
+    biases: AttentionBiases,
+    /// DFlash 2's convolutions around the attention and the feed-forward.
+    attn_conv: Option<DynamicConv>,
+    ffn_conv: Option<DynamicConv>,
+    /// Reads only the last `window` positions (`sliding_attention`).
+    windowed: bool,
+    /// A block row sees no later block row.
+    one_way: bool,
+}
+
+/// A drafter layer's attention biases (`attn_q.bias` … `attn_output.bias`),
+/// each added straight after its projection — before `q_norm` / `k_norm`, as
+/// z-lab's `dflash.py` adds them inside `q_proj` / `k_proj` (`nn.Linear(...,
+/// bias=config.attention_bias)`, read 2026-12-02). gpt-oss's drafters carry all
+/// four (`attention_bias: true`); a file carrying none has none. llama.cpp's
+/// `dflash.cpp` (our ref `4b1a27f`) reads no attention bias, so it refuses such
+/// a file on its tensor count rather than run it.
+#[derive(Default)]
+struct AttentionBiases {
+    q: Option<Tensor>,
+    k: Option<Tensor>,
+    v: Option<Tensor>,
+    o: Option<Tensor>,
+}
+
+/// `x` with `bias` added to every row, where there is one.
+fn plus_bias(x: Tensor, bias: Option<&Tensor>) -> candle_core::Result<Tensor> {
+    match bias {
+        Some(b) => x.broadcast_add(b),
+        None => Ok(x),
+    }
+}
+
+/// Layer `layer`'s attention biases off the file, as f32 on `device`: each
+/// read where `has` names it, and refused unless it is as wide as its
+/// projection's output (`widths`: the queries', keys', values' and output's).
+fn attention_biases(
+    has: impl Fn(&str) -> bool,
+    tensor: &mut impl FnMut(String) -> Result<candle_core::quantized::QTensor, SwarmError>,
+    layer: usize,
+    widths: [usize; 4],
+    device: &Device,
+) -> Result<AttentionBiases, String> {
+    let mut read = |part: &str, width: usize| -> Result<Option<Tensor>, String> {
+        let name = format!("blk.{layer}.{part}.bias");
+        if !has(&name) {
+            return Ok(None);
+        }
+        let bias = tensor(name.clone())
+            .map_err(|e| e.to_string())?
+            .dequantize(device)
+            .and_then(|t| t.to_dtype(DType::F32))
+            .map_err(|e| format!("{name}: {e}"))?;
+        if bias.dims() != [width] {
+            return Err(format!("{name} is {:?}, not [{width}]", bias.dims()));
+        }
+        Ok(Some(bias))
+    };
+    let [q, k, v, o] = widths;
+    Ok(AttentionBiases {
+        q: read("attn_q", q)?,
+        k: read("attn_k", k)?,
+        v: read("attn_v", v)?,
+        o: read("attn_output", o)?,
+    })
+}
+
+/// The RoPE scaling a drafter's file names, refused where this build would
+/// turn it otherwise than the file says: a type other than none, linear or
+/// YaRN, or YaRN ramps other than `RopeScaling::per_pair`'s (`beta_fast` 32,
+/// `beta_slow` 1 — gpt-oss's drafter names exactly those).
+fn rope_scaling_refusal(ct: &gguf_file::Content) -> Option<String> {
+    let md = |key: &str| ct.metadata.get(&format!("dflash.rope.scaling.{key}"));
+    let kind = md("type").and_then(|v| v.to_string().ok()).cloned();
+    match kind.as_deref() {
+        None | Some("none" | "linear") => None,
+        Some("yarn") => [("yarn_beta_fast", 32.0), ("yarn_beta_slow", 1.0)]
+            .into_iter()
+            .find_map(|(key, built)| {
+                let named = md(key).and_then(|v| v.to_f32().ok())?;
+                (named != built)
+                    .then(|| format!("dflash.rope.scaling.{key} = {named}, built {built}"))
+            }),
+        Some(other) => Some(format!("dflash.rope.scaling.type = {other:?} is not built")),
+    }
+}
+
+/// One sublayer's DFlash 2 convolution (`attention_conv` / `mlp_conv`): its
+/// input side (`side` 0) and output side (1) share one projection and one
+/// base, and both read the coefficients projected from the sublayer's
+/// normed input.
+struct DynamicConv {
+    /// `*_conv_proj`: a normed row → `2 · kernel · (hidden / group)`
+    /// coefficients.
+    proj: QMatMul,
+    /// `*_conv_base` `[2, kernel, hidden]` (side, tap, channel), f32.
+    base: Tensor,
+    kernel: usize,
+    group: usize,
+}
+
+impl DynamicConv {
+    fn coefficients(&self, normed: &Tensor) -> candle_core::Result<Tensor> {
+        self.proj.forward(normed)
+    }
+
+    fn apply(&self, x: &Tensor, coefficients: &Tensor, side: usize) -> candle_core::Result<Tensor> {
+        convolve(x, coefficients, &self.base, self.kernel, self.group, side)
+    }
+}
+
+/// DFlash 2's dynamic convolution of a block's rows `x` (`[1, rows, hidden]`),
+/// llama.cpp's `build_dflash2_conv`: row `p`'s channel `c` is
+/// `Σ_tap (coefficients[p][g + G·(tap + kernel·side)] + base[side][tap][c]) ·
+/// x[p − tap][c]`, with `G = hidden / group` and `g = c / group` — causal,
+/// within the block, a row before its first reading zero.
+fn convolve(
+    x: &Tensor,
+    coefficients: &Tensor,
+    base: &Tensor,
+    kernel: usize,
+    group: usize,
+    side: usize,
+) -> candle_core::Result<Tensor> {
+    let (b, rows, hidden) = x.dims3()?;
+    let groups = hidden / group;
+    let per_channel = coefficients
+        .reshape((b, rows, 2, kernel, groups))?
+        .narrow(2, side, 1)?
+        .squeeze(2)?
+        .unsqueeze(4)?
+        .broadcast_as((b, rows, kernel, groups, group))?
+        .contiguous()?
+        .reshape((b, rows, kernel, hidden))?;
+    let taps = per_channel.broadcast_add(&base.get(side)?)?;
+    let mut out: Option<Tensor> = None;
+    for tap in 0..kernel {
+        let earlier = if tap == 0 {
+            x.clone()
+        } else if tap >= rows {
+            x.zeros_like()?
+        } else {
+            Tensor::cat(
+                &[
+                    &Tensor::zeros((b, tap, hidden), x.dtype(), x.device())?,
+                    &x.narrow(1, 0, rows - tap)?,
+                ],
+                1,
+            )?
+        };
+        let term = (taps.narrow(2, tap, 1)?.squeeze(2)? * earlier)?;
+        out = Some(match out {
+            Some(sum) => (sum + term)?,
+            None => term,
+        });
+    }
+    out.ok_or_else(|| candle_core::Error::Msg("a convolution with no taps".into()))
+}
+
+/// Layer `layer`'s `part` (`attn` / `ffn`) convolution off the file:
+/// `blk.N.{part}_conv_base` (no `.weight`, as llama.cpp names it)
+/// `[2, kernel, hidden]` and `blk.N.{part}_conv_proj.weight` from `hidden`
+/// to `2 · kernel · hidden / group`.
+fn dynamic_conv(
+    tensor: &mut impl FnMut(String) -> Result<candle_core::quantized::QTensor, SwarmError>,
+    layer: usize,
+    part: &str,
+    (kernel, group): (usize, usize),
+    hidden: usize,
+    device: &Device,
+) -> Result<DynamicConv, String> {
+    let base_name = format!("blk.{layer}.{part}_conv_base");
+    let base = tensor(base_name.clone())
+        .map_err(|e| e.to_string())?
+        .dequantize(device)
+        .and_then(|t| t.to_dtype(DType::F32))
+        .map_err(|e| format!("{base_name}: {e}"))?;
+    if base.dims() != [2, kernel, hidden] {
+        return Err(format!(
+            "{base_name} is {:?}, not [2, {kernel}, {hidden}]",
+            base.dims()
+        ));
+    }
+    let proj_name = format!("blk.{layer}.{part}_conv_proj.weight");
+    let proj = tensor(proj_name.clone()).map_err(|e| e.to_string())?;
+    let coefficients = 2 * kernel * (hidden / group);
+    if proj.shape().dims() != [coefficients, hidden] {
+        return Err(format!(
+            "{proj_name} is {:?}, not [{coefficients}, {hidden}]",
+            proj.shape().dims()
+        ));
+    }
+    let proj = QMatMul::from_qtensor(proj).map_err(|e| format!("{proj_name}: {e}"))?;
+    Ok(DynamicConv {
+        proj,
+        base,
+        kernel,
+        group,
+    })
+}
+
+/// A selector codebook (`selector_predecessor` / `selector_successor`): one
+/// row of `rank` values a word, kept as the file stores it in system memory
+/// and read a row at a time.
+struct Codebook {
+    table: candle_core::quantized::QTensor,
+    rank: usize,
+    words: usize,
+}
+
+impl Codebook {
+    /// `name` off the file into system memory: `[words, rank]`, its rows
+    /// whole blocks of its type (llama.cpp reads them with `ggml_get_rows`).
+    fn read(
+        ct: &gguf_file::Content,
+        file: &mut std::io::BufReader<std::fs::File>,
+        name: &str,
+        rank: usize,
+    ) -> Result<Self, String> {
+        let table = ct
+            .tensor(file, name, &Device::Cpu)
+            .map_err(|e| format!("{name}: {e}"))?;
+        let (words, width) = table.shape().dims2().map_err(|e| format!("{name}: {e}"))?;
+        if width != rank || !rank.is_multiple_of(table.dtype().block_size()) {
+            return Err(format!(
+                "{name} rows of {width} {:?}, the selector's rank is {rank}",
+                table.dtype()
+            ));
+        }
+        Ok(Self { table, rank, words })
+    }
+
+    /// The row of `word`, as f32.
+    fn row(&self, word: u32) -> Result<Vec<f32>, SwarmError> {
+        let word = word as usize;
+        if word >= self.words {
+            return Err(SwarmError::Internal(format!(
+                "block drafter: word {word} is past the selector's {} rows",
+                self.words
+            )));
+        }
+        let dtype = self.table.dtype();
+        // The one row, in the file's layout (`QTensor::rows_bytes`): never the
+        // whole table copied out for one word (#559).
+        let bytes = self
+            .table
+            .rows_bytes(&[word])
+            .map_err(SwarmError::internal)?;
+        let row = candle_core::quantized::QTensor::new(
+            candle_core::quantized::QStorage::from_data(
+                std::borrow::Cow::Owned(bytes),
+                &Device::Cpu,
+                dtype,
+            )
+            .map_err(SwarmError::internal)?,
+            (self.rank,),
+        )
+        .and_then(|t| t.dequantize(&Device::Cpu))
+        .and_then(|t| t.to_vec1::<f32>())
+        .map_err(SwarmError::internal)?;
+        Ok(row)
+    }
+}
+
+/// DFlash 2's selector: each guess chosen among its row's `top_k` likeliest
+/// words by its own score plus the pair score after the guess before it.
+struct Selector {
+    /// `selector_hidden`: a guess's normed row → `rank` gates.
+    hidden: QMatMul,
+    predecessor: Codebook,
+    successor: Codebook,
+    top_k: usize,
+}
+
+impl Selector {
+    /// The guesses after `anchor`, one a row of `ranked` (each row's
+    /// likeliest words with their log-probabilities, `out` the rows' normed
+    /// states that gate the pair score).
+    fn pick(
+        &self,
+        anchor: u32,
+        ranked: &[Vec<(u32, f32)>],
+        out: &Tensor,
+    ) -> Result<Vec<u32>, SwarmError> {
+        // The walk chooses among a row's `top_k` likeliest words only, as
+        // llama.cpp's lattice does, however long the rows it is handed.
+        let trimmed: Vec<Vec<(u32, f32)>>;
+        let ranked = if ranked.iter().any(|r| r.len() > self.top_k) {
+            trimmed = ranked
+                .iter()
+                .map(|r| r[..r.len().min(self.top_k)].to_vec())
+                .collect();
+            &trimmed[..]
+        } else {
+            ranked
+        };
+        let gates: Vec<Vec<f32>> = self
+            .hidden
+            .forward(out)
+            .and_then(|g| g.squeeze(0))
+            .and_then(|g| g.to_dtype(DType::F32))
+            .and_then(|g| g.to_vec2())
+            .map_err(|e| SwarmError::Internal(format!("block drafter selector gates: {e}")))?;
+        selector_walk(
+            anchor,
+            ranked,
+            &gates,
+            |w| self.predecessor.row(w),
+            |w| self.successor.row(w),
+        )
+    }
+}
+
+/// llama.cpp's DFlash 2 walk (`common/speculative.cpp`, `is_dflash2`): at
+/// each guess, the candidate whose score after the guess before it (the
+/// anchor first) is the greatest — `unary[s] + Σ_r succ[cand_s][r] ·
+/// pred[before][r] · gate[r]`, the first of equal maxima as
+/// `std::max_element` keeps. Its `p_min` cut is off by default there and
+/// not built here: how many guesses a round makes is the caller's.
+/// A row's unary scores may be its log-probabilities instead of its logits:
+/// the two differ by one figure a row, which moves no choice.
+fn selector_walk(
+    anchor: u32,
+    ranked: &[Vec<(u32, f32)>],
+    gates: &[Vec<f32>],
+    predecessor: impl Fn(u32) -> Result<Vec<f32>, SwarmError>,
+    successor: impl Fn(u32) -> Result<Vec<f32>, SwarmError>,
+) -> Result<Vec<u32>, SwarmError> {
+    if gates.len() != ranked.len() {
+        return Err(SwarmError::Internal(format!(
+            "block drafter selector: {} rows of gates for {} guesses",
+            gates.len(),
+            ranked.len()
+        )));
+    }
+    let mut before = anchor;
+    let mut picks = Vec::with_capacity(ranked.len());
+    for (candidates, gate) in ranked.iter().zip(gates) {
+        let gated: Vec<f32> = predecessor(before)?
+            .iter()
+            .zip(gate)
+            .map(|(p, g)| p * g)
+            .collect();
+        let scores: Vec<f32> = candidates
+            .iter()
+            .map(|&(word, unary)| {
+                successor(word)
+                    .map(|s| s.iter().zip(&gated).map(|(a, b)| a * b).sum::<f32>() + unary)
+            })
+            .collect::<Result<_, _>>()?;
+        let best = crate::inference::sampling::argmax(&scores) as usize;
+        before = candidates.get(best).map(|c| c.0).ok_or_else(|| {
+            SwarmError::Internal("block drafter selector: a guess with no candidates".into())
+        })?;
+        picks.push(before);
+    }
+    Ok(picks)
+}
+
+/// Each ranked row with the selector's pick moved first, the rest in their
+/// rank order, cut to `k`: what [`BlockDrafter::draft_ranked`] answers for a
+/// DFlash 2 drafter, so a row's first is the guess `draft` makes there and a
+/// tree's trunk (`draft_tree::GrownTree::from_marginals`, `rows[d][0]`) is
+/// the selector's chain. Measured 2026-11-22 before it: the prose trees'
+/// trunks were each row's likeliest word, a chain the selector never chose.
+fn with_picks_first(
+    mut rows: Vec<Vec<(u32, f32)>>,
+    picks: &[u32],
+    k: usize,
+) -> Vec<Vec<(u32, f32)>> {
+    for (row, &pick) in rows.iter_mut().zip(picks) {
+        if let Some(at) = row.iter().position(|w| w.0 == pick) {
+            let word = row.remove(at);
+            row.insert(0, word);
+        }
+        row.truncate(k);
+    }
+    rows
+}
+
+/// A loaded block drafter, attached to the whole model it guesses for.
+pub(crate) struct BlockDrafter {
+    fc: QMatMul,
+    hidden_norm: RmsNorm,
+    layers: Vec<DrafterLayer>,
+    norm: RmsNorm,
+    /// The target layers (absolute) whose outputs make a context row, in the
+    /// order `fc` reads them.
+    target_layers: Vec<usize>,
+    block_size: usize,
+    mask_token: u32,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    cos: Tensor,
+    sin: Tensor,
+    window: Option<usize>,
+    rule: AttentionRule,
+    /// DFlash 2's selector; `None` for DFlash 1, whose guess is a row's
+    /// likeliest word.
+    selector: Option<Selector>,
+    device: Device,
+    /// Weights and a full cache, charged when attached — the selector's
+    /// codebooks included, though they sit in system memory whatever the
+    /// device (an over-count of the card by their size, never an under-count).
+    pub(crate) bytes: u64,
+}
+
+/// One request's drafter cache: each layer's keys and values of the context
+/// rows taken in. Its positions count from the first row taken in — RoPE is
+/// relative and the mask reads only distances, so a drafter starting
+/// mid-prompt attends as one started at 0 would over the same rows.
+#[derive(Default)]
+pub(crate) struct BlockCache {
+    kv: Vec<Option<LayerKv>>,
+    /// Context rows held — the next block's first position.
+    len: usize,
+}
+
+/// The additive mask of one layer's block rows, `rows` queries from position
+/// `start` over the keys `0..start + rows` — `None` where every key is seen.
+/// A row at `p` sees a key at `j` where (one-way) `j ≤ p`, and (windowed)
+/// `|p − j| < window`: z-lab's `_attention_mask` with `query_position =
+/// key_len − q_len + i` — a key AHEAD of the row (a both-ways block) is held
+/// to the window too, which binds only where the block is longer than it.
+pub(crate) fn block_mask(
+    rows: usize,
+    start: usize,
+    one_way: bool,
+    window: Option<usize>,
+    device: &Device,
+) -> candle_core::Result<Option<Tensor>> {
+    let keys = start + rows;
+    let window_binds = window.is_some_and(|w| start + rows > w);
+    if !one_way && !window_binds {
+        return Ok(None);
+    }
+    let mask: Vec<f32> = (0..rows)
+        .flat_map(|i| {
+            let p = start + i;
+            (0..keys).map(move |j| {
+                let seen = (!one_way || j <= p) && window.is_none_or(|w| p.abs_diff(j) < w);
+                if seen {
+                    0.0
+                } else {
+                    f32::NEG_INFINITY
+                }
+            })
+        })
+        .collect();
+    Tensor::from_slice(&mask, (rows, keys), device).map(Some)
+}
+
+fn meta_u32(v: &gguf_file::Value) -> Option<u32> {
+    v.to_u32()
+        .ok()
+        .or_else(|| v.to_i32().ok().and_then(|x| u32::try_from(x).ok()))
+        .or_else(|| v.to_u64().ok().and_then(|x| u32::try_from(x).ok()))
+}
+
+/// Do two figures name the same value — one stored as an f32 in a file, the
+/// other the f64 it was written from (Gemma 4 12B's √3840 is 61.9677353… in
+/// f64, 61.967735 in the drafter's header)?
+fn same_figure(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// A drafter file's scales, as its header states them (`None`: not stated).
+#[derive(Clone, Copy, Debug, Default)]
+struct DrafterFigures {
+    /// `dflash.embedding_scale`: what the block's table rows are multiplied by.
+    embedding_scale: Option<f32>,
+    /// `dflash.final_logit_softcapping`: the cap on the head's scores.
+    final_softcap: Option<f32>,
+    /// `dflash.logit_scale`.
+    logit_scale: Option<f32>,
+}
+
+impl DrafterFigures {
+    /// Why these figures cannot run beside a target whose lookup multiplies a
+    /// row by `target_scale` ([`SplitModel::embedding_scale`]) and whose head
+    /// caps at `target_cap` — `None` where they are the target's own, since
+    /// the block goes through that lookup and that head. A scale not stated
+    /// is the target's; a logit scale other than 1 is not built.
+    fn refusal_beside(self, target_scale: f64, target_cap: Option<f32>) -> Option<String> {
+        if let Some(v) = self.embedding_scale {
+            if !same_figure(f64::from(v), target_scale) {
+                return Some(format!(
+                    "dflash.embedding_scale = {v}, the model's lookup scales by {target_scale}"
+                ));
+            }
+        }
+        if let Some(v) = self.final_softcap.filter(|&v| v != 0.0) {
+            let own = target_cap.unwrap_or(0.0);
+            if !same_figure(f64::from(v), f64::from(own)) {
+                return Some(format!(
+                    "dflash.final_logit_softcapping = {v}, the model's head caps at {own}"
+                ));
+            }
+        }
+        if let Some(v) = self.logit_scale.filter(|&v| v != 1.0) {
+            return Some(format!("dflash.logit_scale = {v} is not built"));
+        }
+        None
+    }
+}
+
+/// The model's layers a drafter reads, off its file: `dflash.target_layers`
+/// stores each as its id + 1 (llama.cpp reads that layer's INPUT, the output
+/// of the id). `None` where the key is missing or names no layer.
+fn target_layers_in(ct: &gguf_file::Content) -> Option<Vec<usize>> {
+    ct.metadata
+        .get("dflash.target_layers")?
+        .to_vec()
+        .ok()?
+        .iter()
+        .map(|v| meta_u32(v).and_then(|id| (id as usize).checked_sub(1)))
+        .collect()
+}
+
+/// Why a drafter file cannot run as written when it carries tensors the
+/// loader never read (`read`): the first by name, and how many more — `None`
+/// where every one was read. "A GGUF tensor the loader ignores is a feature
+/// silently missing" (`arch-inference.md`): llama.cpp's DFlash layer reads
+/// optional post-norms, an output scale, per-layer `rope_freqs` and sinks that
+/// no drafter here carries yet, and gpt-oss's carries attention biases.
+fn unread_tensors<'a>(
+    names: impl Iterator<Item = &'a String>,
+    read: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let mut unread: Vec<&String> = names.filter(|name| !read.contains(*name)).collect();
+    unread.sort();
+    let first = unread.first()?;
+    Some(match unread.len() {
+        1 => format!("tensor {first} is not built"),
+        n => format!("tensor {first} and {} more are not built", n - 1),
+    })
+}
+
+/// What a split's coordinator needs of the drafter beside its first segment
+/// before it asks the segments for rows (#428 stage 3), read off the file's
+/// header ([`plan_in`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlockPlan {
+    /// The model's layers whose outputs the drafter reads.
+    pub target_layers: Vec<usize>,
+    /// Its block: the next token and as many guesses less one.
+    pub block_size: usize,
+}
+
+/// [`BlockPlan`] of the drafter in `dir` ([`BLOCK_DRAFTER_FILE`]); `None`
+/// where there is none, it is switched off ([`block_drafter_on`]) or its
+/// header does not name its layers. Whether the worker attached it is the
+/// worker's answer, at the first draft.
+pub(crate) fn plan_in(dir: &Path) -> Option<BlockPlan> {
+    if !block_drafter_on() {
+        return None;
+    }
+    let file = std::fs::File::open(dir.join(BLOCK_DRAFTER_FILE)).ok()?;
+    let ct = gguf_file::Content::read(&mut std::io::BufReader::new(file)).ok()?;
+    let target_layers = target_layers_in(&ct).filter(|l| !l.is_empty())?;
+    let block_size = ct
+        .metadata
+        .get("dflash.block_size")
+        .and_then(meta_u32)
+        .unwrap_or(16) as usize;
+    Some(BlockPlan {
+        target_layers,
+        block_size,
+    })
+}
+
+impl BlockDrafter {
+    /// Where its weights and cache live: the target's device, or system
+    /// memory beside a card/processor split (`drafter_home`).
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Load `path` for `target`, refusing a file it cannot run as written:
+    /// not a `dflash` file, a part this loader does not build (a draft
+    /// vocabulary, scaled logits, M-RoPE sections that are not plain, DFlash
+    /// 2's convolutions without its selector), or one that does not fit the target (its
+    /// width, its layers, its token table, an embedding scale or soft cap that
+    /// is not the target's own — [`DrafterFigures`]). It runs on the
+    /// target's own device — the card where the model's first layers are, as
+    /// llama.cpp loads a DFlash drafter on the target's devices.
+    pub(crate) fn load(
+        path: &Path,
+        target: &SplitModel,
+        device: &Device,
+    ) -> Result<Self, SwarmError> {
+        let fail = |what: String| {
+            SwarmError::Internal(format!("block drafter {}: {what}", path.display()))
+        };
+        // The block is embedded by the model's token table and read by its
+        // head: a whole model, or a first segment beside the head's part
+        // (`SplitModel::drafter_head`), whose other layers' rows its peers
+        // send (#428 stage 3).
+        if target.layer_start != 0
+            || target.tok_embeddings.is_none()
+            || (target.output.is_none() && target.drafter_head.is_none())
+        {
+            return Err(fail(
+                "the model's token table and output head are not both here".into(),
+            ));
+        }
+        let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
+        let mut file = std::io::BufReader::new(file);
+        let ct = gguf_file::Content::read(&mut file).map_err(|e| fail(e.to_string()))?;
+        let md = |key: &str| ct.metadata.get(key);
+        let arch = md("general.architecture")
+            .and_then(|v| v.to_string().ok())
+            .cloned()
+            .unwrap_or_default();
+        if arch != "dflash" {
+            return Err(fail(format!("architecture {arch:?}, not \"dflash\"")));
+        }
+        let num = |key: &str| md(&format!("dflash.{key}")).and_then(meta_u32);
+        let shape = DrafterShape::read(&ct).map_err(fail)?;
+        let DrafterShape {
+            hidden,
+            n_layers,
+            n_head,
+            n_kv_head,
+            head_dim,
+        } = shape;
+        let block_size = num("block_size").unwrap_or(16) as usize;
+        let eps = md("dflash.attention.layer_norm_rms_epsilon")
+            .and_then(|v| v.to_f32().ok())
+            .unwrap_or(1e-6) as f64;
+        let theta = md("dflash.rope.freq_base")
+            .and_then(|v| v.to_f32().ok())
+            .unwrap_or(10_000.0);
+        let mask_token = md("tokenizer.ggml.mask_token_id")
+            .and_then(meta_u32)
+            .ok_or_else(|| fail("no tokenizer.ggml.mask_token_id".into()))?;
+        let target_layers = target_layers_in(&ct)
+            .ok_or_else(|| fail("no dflash.target_layers, or one that is not a layer".into()))?;
+        // What this loader does not build is refused by name, never skipped.
+        // The block is embedded by the TARGET's lookup and read by its head
+        // (`SplitModel::embed_ids`, `logits_from`), so a file's embedding
+        // scale and final soft cap are built exactly where they are the
+        // target's own: Gemma's √hidden (llama.cpp's converter writes it for
+        // a Gemma target since PR #29802 — without it the drafter ran on
+        // embeddings ~62× too small, 3.77 → 4.38 kept a block on Gemma 4
+        // 26B-A4B) and its cap of 30. A file naming no scale is embedded as
+        // its target embeds. Any other figure is refused.
+        let figure = |key: &str| md(key).and_then(|v| v.to_f32().ok());
+        let figures = DrafterFigures {
+            embedding_scale: figure("dflash.embedding_scale"),
+            final_softcap: figure("dflash.final_logit_softcapping"),
+            logit_scale: figure("dflash.logit_scale"),
+        };
+        if let Some(why) =
+            figures.refusal_beside(target.embedding_scale(), target.final_logit_softcap)
+        {
+            return Err(fail(why));
+        }
+        if let Some(sections) = md("dflash.rope.dimension_sections").and_then(|v| v.to_vec().ok()) {
+            let s: Vec<u32> = sections.iter().filter_map(meta_u32).collect();
+            if s.first().copied() != Some((head_dim / 2) as u32)
+                || s.iter().skip(1).any(|&x| x != 0)
+            {
+                return Err(fail(format!("rope sections {s:?} are not plain")));
+            }
+        }
+        if let Some(why) = rope_scaling_refusal(&ct) {
+            return Err(fail(why));
+        }
+        // DFlash 2: convolutions in every layer and a selector, read only
+        // together, as llama.cpp reads them (`selector_hidden.weight` names
+        // the file DFlash 2, its keys required).
+        let dflash2 = ct.tensor_infos.contains_key("selector_hidden.weight");
+        let dflash2_shape = if dflash2 {
+            let need = |key: &str| {
+                num(key)
+                    .map(|v| v as usize)
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| fail(format!("DFlash 2 without dflash.{key}")))
+            };
+            let (kernel, group) = (need("conv_kernel_size")?, need("conv_group_size")?);
+            let (rank, top_k) = (need("selector_rank")?, need("selector_top_k")?);
+            if !hidden.is_multiple_of(group) {
+                return Err(fail(format!(
+                    "convolution groups of {group} in a width of {hidden}"
+                )));
+            }
+            Some((kernel, group, rank, top_k))
+        } else {
+            if let Some(name) = ct
+                .tensor_infos
+                .keys()
+                .find(|name| name.contains("conv_") || name.contains("selector"))
+            {
+                return Err(fail(format!(
+                    "tensor {name} without selector_hidden.weight is not built"
+                )));
+            }
+            None
+        };
+        if let Some(name) = ct.tensor_infos.keys().find(|name| {
+            [
+                "d2t",
+                "markov",
+                "conf_proj",
+                "hc_",
+                "attn_sinks",
+                "_exps",
+                "attn_q_a",
+                "attn_kv",
+            ]
+            .iter()
+            .any(|part| name.contains(part))
+        }) {
+            return Err(fail(format!("tensor {name} is not built")));
+        }
+        if hidden != target.hidden_dim {
+            return Err(fail(format!(
+                "width {hidden}, the model's is {}",
+                target.hidden_dim
+            )));
+        }
+        if target_layers.is_empty() || target_layers.iter().any(|&l| l >= target.total_layers) {
+            return Err(fail(format!(
+                "target layers {target_layers:?} of a {}-layer model",
+                target.total_layers
+            )));
+        }
+        if target
+            .embedding_rows()
+            .is_none_or(|rows| mask_token as usize >= rows)
+        {
+            return Err(fail(format!(
+                "mask token {mask_token} is past the token table"
+            )));
+        }
+        if block_size < 2 || n_head == 0 || n_kv_head == 0 || !n_head.is_multiple_of(n_kv_head) {
+            return Err(fail(format!(
+                "block {block_size}, heads {n_head}/{n_kv_head}"
+            )));
+        }
+        let window = md("dflash.attention.sliding_window")
+            .and_then(meta_u32)
+            .map(|w| w as usize)
+            .filter(|&w| w > 0);
+        let pattern: Vec<bool> = md("dflash.attention.sliding_window_pattern")
+            .and_then(|v| v.to_vec().ok())
+            .map(|v| v.iter().map(|b| b.to_bool().unwrap_or(false)).collect())
+            .unwrap_or_default();
+        let rule = attention_rule(md("dflash.attention.causal").and_then(|v| v.to_bool().ok()));
+
+        // The model's device, or system memory beside a card that has no
+        // room for it ([`drafter_home`]).
+        let device = device.clone();
+        // What it is charged: the one figure the rule before the load weighed.
+        let bytes = charged(&ct, &shape);
+        // The selector's codebooks stay in system memory: the walk reads a
+        // few rows of them on the host. Every candidate is a word of the
+        // model's head, so each must have a row.
+        let codebooks = match dflash2_shape {
+            Some((_, _, rank, _)) => {
+                let predecessor =
+                    Codebook::read(&ct, &mut file, "selector_predecessor.weight", rank)
+                        .map_err(fail)?;
+                let successor = Codebook::read(&ct, &mut file, "selector_successor.weight", rank)
+                    .map_err(fail)?;
+                let words = target.embedding_rows().unwrap_or(0);
+                if predecessor.words < words || successor.words < words {
+                    return Err(fail(format!(
+                        "selector codebooks of {} and {} words, the model's head has {words}",
+                        predecessor.words, successor.words
+                    )));
+                }
+                Some((predecessor, successor))
+            }
+            None => None,
+        };
+        // Every tensor read is named here, so one the file carries and this
+        // loader never reads is refused below, never skipped: until 2026-12-02
+        // gpt-oss's drafter would have loaded without its attention biases
+        // and guessed from the wrong arithmetic, saying nothing.
+        let mut read: std::collections::HashSet<String> = if codebooks.is_some() {
+            ["selector_predecessor.weight", "selector_successor.weight"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        } else {
+            Default::default()
+        };
+        let mut tensor = |name: String| {
+            if !ct.tensor_infos.contains_key(&name) {
+                return Err(fail(format!("no {name}")));
+            }
+            let t = ct
+                .tensor(&mut file, &name, &device)
+                .map_err(|e| fail(format!("{name}: {e}")));
+            read.insert(name);
+            t
+        };
+        let has = |name: &str| ct.tensor_infos.contains_key(name);
+        let mm = |t: candle_core::quantized::QTensor| {
+            QMatMul::from_qtensor(t).map_err(SwarmError::internal)
+        };
+        let norm = |t: candle_core::quantized::QTensor| {
+            RmsNorm::from_qtensor(t, eps).map_err(SwarmError::internal)
+        };
+        let fc_weight = tensor("fc.weight".into())?;
+        let fc_in = fc_weight.shape().dims().get(1).copied().unwrap_or(0);
+        if fc_in != target_layers.len() * hidden {
+            return Err(fail(format!(
+                "fc reads {fc_in} values, {} layers of {hidden} are {}",
+                target_layers.len(),
+                target_layers.len() * hidden
+            )));
+        }
+        let fc = mm(fc_weight)?;
+        let hidden_norm = norm(tensor("enc.output_norm.weight".into())?)?;
+        let out_norm = norm(tensor("output_norm.weight".into())?)?;
+        let mut layers = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            let p = |what: &str| format!("blk.{l}.{what}.weight");
+            let windowed = window.is_some() && pattern.get(l).copied().unwrap_or(false);
+            let (attn_conv, ffn_conv) = match dflash2_shape {
+                Some((kernel, group, _, _)) => (
+                    Some(
+                        dynamic_conv(&mut tensor, l, "attn", (kernel, group), hidden, &device)
+                            .map_err(fail)?,
+                    ),
+                    Some(
+                        dynamic_conv(&mut tensor, l, "ffn", (kernel, group), hidden, &device)
+                            .map_err(fail)?,
+                    ),
+                ),
+                None => (None, None),
+            };
+            let biases = attention_biases(
+                has,
+                &mut tensor,
+                l,
+                [
+                    n_head * head_dim,
+                    n_kv_head * head_dim,
+                    n_kv_head * head_dim,
+                    hidden,
+                ],
+                &device,
+            )
+            .map_err(fail)?;
+            layers.push(DrafterLayer {
+                attn_norm: norm(tensor(p("attn_norm"))?)?,
+                wq: mm(tensor(p("attn_q"))?)?,
+                wk: mm(tensor(p("attn_k"))?)?,
+                wv: mm(tensor(p("attn_v"))?)?,
+                wo: mm(tensor(p("attn_output"))?)?,
+                q_norm: norm(tensor(p("attn_q_norm"))?)?,
+                k_norm: norm(tensor(p("attn_k_norm"))?)?,
+                ffn_norm: norm(tensor(p("ffn_norm"))?)?,
+                gate: mm(tensor(p("ffn_gate"))?)?,
+                up: mm(tensor(p("ffn_up"))?)?,
+                down: mm(tensor(p("ffn_down"))?)?,
+                biases,
+                attn_conv,
+                ffn_conv,
+                windowed,
+                one_way: match rule {
+                    AttentionRule::BothWays => false,
+                    AttentionRule::SlidingOneWay => windowed,
+                    AttentionRule::OneWay => true,
+                },
+            });
+        }
+        // Its positions turn as the file says, read as a model's are
+        // (`rope::LayerRope`, its `dflash.rope.scaling.*` keys): gpt-oss's
+        // drafter turns by its target's YaRN (a factor of 32 over 4,096
+        // positions, z-lab's `rope_scaling`), every other drafter here names no
+        // scaling and keeps the plain tables bit for bit. llama.cpp's
+        // `dflash.cpp` turns it the same way (`ggml_rope_ext` with the file's
+        // YaRN figures); z-lab's config says `truncate: false`, which rounds
+        // the ramp's ends a fraction of a pair differently from llama.cpp's
+        // `ggml_rope_yarn_corr_dims`, whose rounding the target's own layers
+        // take here too.
+        let scaling = super::rope::LayerRope::read(&ct, theta).scaling;
+        let (cos, sin) = super::rope::tables_for(
+            head_dim,
+            theta,
+            &scaling,
+            None,
+            BLOCK_MOST_POSITIONS + block_size,
+            &device,
+        )
+        .map_err(|e| fail(format!("rope tables: {e}")))?;
+        let selector = match (dflash2_shape, codebooks) {
+            (Some((_, _, rank, top_k)), Some((predecessor, successor))) => {
+                let gates = tensor("selector_hidden.weight".into())?;
+                if gates.shape().dims() != [rank, hidden] {
+                    return Err(fail(format!(
+                        "selector_hidden.weight is {:?}, not [{rank}, {hidden}]",
+                        gates.shape().dims()
+                    )));
+                }
+                Some(Selector {
+                    hidden: mm(gates)?,
+                    predecessor,
+                    successor,
+                    top_k,
+                })
+            }
+            _ => None,
+        };
+        if let Some(why) = unread_tensors(ct.tensor_infos.keys(), &read) {
+            return Err(fail(why));
+        }
+        Ok(Self {
+            fc,
+            hidden_norm,
+            layers,
+            norm: out_norm,
+            target_layers,
+            block_size,
+            mask_token,
+            n_head,
+            n_kv_head,
+            head_dim,
+            cos,
+            sin,
+            window,
+            rule,
+            selector,
+            device,
+            bytes,
+        })
+    }
+
+    /// A drafter with no layers reading `target_layers` of a `hidden`-wide
+    /// model on the processor — for tests that ask where one sits, never
+    /// what it guesses.
+    #[cfg(test)]
+    pub(crate) fn placeholder(hidden: usize, target_layers: Vec<usize>) -> Self {
+        let quantized = |rows: usize, cols: usize| {
+            let w = Tensor::zeros((rows, cols), candle_core::DType::F32, &Device::Cpu).unwrap();
+            let q = candle_core::quantized::QTensor::quantize(
+                &w,
+                candle_core::quantized::GgmlDType::F32,
+            )
+            .unwrap();
+            QMatMul::from_qtensor(q).unwrap()
+        };
+        let norm = || {
+            let w = Tensor::ones((hidden,), candle_core::DType::F32, &Device::Cpu).unwrap();
+            let q = candle_core::quantized::QTensor::quantize(
+                &w,
+                candle_core::quantized::GgmlDType::F32,
+            )
+            .unwrap();
+            RmsNorm::from_qtensor(q, 1e-6).unwrap()
+        };
+        let empty = Tensor::zeros((1, 1), candle_core::DType::F32, &Device::Cpu).unwrap();
+        Self {
+            fc: quantized(hidden, target_layers.len() * hidden),
+            hidden_norm: norm(),
+            layers: Vec::new(),
+            norm: norm(),
+            target_layers,
+            block_size: 16,
+            mask_token: 0,
+            n_head: 1,
+            n_kv_head: 1,
+            head_dim: hidden,
+            cos: empty.clone(),
+            sin: empty,
+            window: None,
+            rule: AttentionRule::BothWays,
+            selector: None,
+            device: Device::Cpu,
+            bytes: 0,
+        }
+    }
+
+    /// The target layers (absolute) a forward keeps for the drafter.
+    pub(crate) fn target_layers(&self) -> &[usize] {
+        &self.target_layers
+    }
+
+    /// The block the drafter was trained on: the most guesses a draft makes
+    /// is one less.
+    pub(crate) fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// Context rows (`[1, n, hidden]`) from the target's kept outputs — one
+    /// `[1, n, hidden]` per [`Self::target_layers`] entry, in that order.
+    pub(crate) fn context_rows(&self, kept: &[Tensor]) -> Result<Tensor, SwarmError> {
+        let err = |what: &'static str| {
+            move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
+        };
+        let on: Vec<Tensor> = kept
+            .iter()
+            .map(|t| {
+                t.to_device(&self.device)
+                    .and_then(|t| t.to_dtype(DType::F32))
+            })
+            .collect::<Result<_, _>>()
+            .map_err(err("context to its device"))?;
+        let joined = Tensor::cat(&on, 2).map_err(err("context rows"))?;
+        let x = self.fc.forward(&joined).map_err(err("fc"))?;
+        self.hidden_norm.forward(&x).map_err(err("hidden norm"))
+    }
+
+    /// One layer over the block `x` (`[1, rows, hidden]`), its context rows
+    /// `ctx` taken in at the cache's next positions `base..`.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_forward(
+        &self,
+        layer: &DrafterLayer,
+        x: &Tensor,
+        ctx: Option<&Tensor>,
+        base: usize,
+        kv: &mut Option<LayerKv>,
+        kv_reserve: usize,
+    ) -> candle_core::Result<Tensor> {
+        let (_, rows, _) = x.dims3()?;
+        let (h, kh, d) = (self.n_head, self.n_kv_head, self.head_dim);
+        let normed = layer.attn_norm.forward(x)?;
+        // DFlash 2: the block's normed rows are convolved before their
+        // queries, keys and values; the coefficients, projected from the
+        // rows before it, serve the output's convolution too.
+        let (normed, attn_coefficients) = match &layer.attn_conv {
+            Some(conv) => {
+                let c = conv.coefficients(&normed)?;
+                (conv.apply(&normed, &c, 0)?, Some(c))
+            }
+            None => (normed, None),
+        };
+        // The context rows feed keys and values unnormed by this layer.
+        let kv_in = match ctx {
+            Some(c) => Tensor::cat(&[c, &normed], 1)?,
+            None => normed.clone(),
+        };
+        let (n_in, k, v) = self.keys_and_values(layer, &kv_in, base)?;
+        let start = base + n_in - rows;
+        let q = plus_bias(layer.wq.forward(&normed)?, layer.biases.q.as_ref())?
+            .reshape((1, rows, h, d))?;
+        let q = layer.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
+        let q = self.rope(&q, start, rows)?;
+        let (k_all, v_all) = crate::inference::layers::append_to_cache(
+            kv,
+            &k,
+            &v,
+            base,
+            KvStorage::F32,
+            BLOCK_MOST_POSITIONS,
+            kv_reserve,
+            None,
+        )?;
+        let mask = block_mask(
+            rows,
+            start,
+            layer.one_way,
+            self.window.filter(|_| layer.windowed),
+            &self.device,
+        )?;
+        let y = crate::inference::layers::matmul_attention(
+            &q,
+            &k_all,
+            &v_all,
+            mask.as_ref(),
+            d,
+            h,
+            kh,
+            None,
+            None,
+        )?;
+        let y = y.transpose(1, 2)?.reshape((1, rows, h * d))?;
+        let y = plus_bias(layer.wo.forward(&y)?, layer.biases.o.as_ref())?;
+        let y = match (&layer.attn_conv, &attn_coefficients) {
+            (Some(conv), Some(c)) => conv.apply(&y, c, 1)?,
+            _ => y,
+        };
+        let x = (x + y)?;
+        let normed = layer.ffn_norm.forward(&x)?;
+        let (normed, ffn_coefficients) = match &layer.ffn_conv {
+            Some(conv) => {
+                let c = conv.coefficients(&normed)?;
+                (conv.apply(&normed, &c, 0)?, Some(c))
+            }
+            None => (normed, None),
+        };
+        let ff = layer.down.forward(&crate::inference::fast_math::silu_mul(
+            &layer.gate.forward(&normed)?,
+            &layer.up.forward(&normed)?,
+        )?)?;
+        let ff = match (&layer.ffn_conv, &ffn_coefficients) {
+            (Some(conv), Some(c)) => conv.apply(&ff, c, 1)?,
+            _ => ff,
+        };
+        x + ff
+    }
+
+    /// Take in `context` alone (`[1, n, hidden]`) — a long catch-up's earlier
+    /// pieces: each layer's keys and values of those rows, no block. A
+    /// context row's keys depend on nothing else, so they are the ones a
+    /// draft would have made of them.
+    pub(crate) fn take_in(
+        &self,
+        cache: &mut BlockCache,
+        context: &Tensor,
+        kv_reserve: usize,
+        for_the_owner: bool,
+    ) -> Result<(), SwarmError> {
+        let err = |what: &'static str| {
+            move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
+        };
+        let n = context.dim(1).map_err(err("context"))?;
+        if cache.len + n > BLOCK_MOST_POSITIONS {
+            return Err(SwarmError::Internal(format!(
+                "block drafter: its cache would pass {BLOCK_MOST_POSITIONS} positions"
+            )));
+        }
+        if cache.kv.len() != self.layers.len() {
+            cache.kv.resize_with(self.layers.len(), || None);
+        }
+        let ctx = context.to_device(&self.device).map_err(err("context"))?;
+        let base = cache.len;
+        crate::inference::cpu_pools::in_phase_pool(n, 1, for_the_owner, false, || {
+            for (layer, kv) in self.layers.iter().zip(cache.kv.iter_mut()) {
+                let (_, k, v) = self.keys_and_values(layer, &ctx, base)?;
+                crate::inference::layers::append_to_cache(
+                    kv,
+                    &k,
+                    &v,
+                    base,
+                    KvStorage::F32,
+                    BLOCK_MOST_POSITIONS,
+                    kv_reserve,
+                    None,
+                )?;
+            }
+            Ok::<_, candle_core::Error>(())
+        })
+        .map_err(err("take in"))?;
+        cache.len += n;
+        Ok(())
+    }
+
+    /// `rows` (`[1, n, hidden]`, at positions `base..`) as one layer's keys
+    /// and values, heads first and turned: `(n, k, v)`.
+    fn keys_and_values(
+        &self,
+        layer: &DrafterLayer,
+        rows: &Tensor,
+        base: usize,
+    ) -> candle_core::Result<(usize, Tensor, Tensor)> {
+        let (kh, d) = (self.n_kv_head, self.head_dim);
+        let n = rows.dim(1)?;
+        let k =
+            plus_bias(layer.wk.forward(rows)?, layer.biases.k.as_ref())?.reshape((1, n, kh, d))?;
+        let k = layer.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
+        let v = plus_bias(layer.wv.forward(rows)?, layer.biases.v.as_ref())?
+            .reshape((1, n, kh, d))?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let k = self.rope(&k, base, n)?;
+        Ok((n, k, v))
+    }
+
+    /// NEOX RoPE over every channel of `t` (`[1, heads, n, d]`) at
+    /// positions `at..at + n`.
+    fn rope(&self, t: &Tensor, at: usize, n: usize) -> candle_core::Result<Tensor> {
+        crate::inference::layers::rope_over_heads(
+            t,
+            &self.cos.narrow(0, at, n)?,
+            &self.sin.narrow(0, at, n)?,
+            self.head_dim,
+            true,
+        )
+    }
+
+    /// Take in `context` (`[1, n, hidden]`, from [`Self::context_rows`]) at
+    /// the cache's next positions, then guess `guesses` tokens after `anchor`
+    /// — the last token, not yet read by the target — in one forward of the
+    /// block `[anchor, mask × guesses]`. The block's own keys are cut from
+    /// the cache after; the context rows stay. The target's table embeds the
+    /// block and its head reads the rows OUTSIDE the drafter's forward, so
+    /// no closure here holds the target (a card build's `SplitModel` is not
+    /// `Sync`, gotcha #912).
+    ///
+    /// One paced step (`inference::pace`, #440 step 4): a draft is a forward of
+    /// its own, beside the target's.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft(
+        &self,
+        target: &SplitModel,
+        cache: &mut BlockCache,
+        context: Option<&Tensor>,
+        anchor: u32,
+        guesses: usize,
+        kv_reserve: usize,
+        for_the_owner: bool,
+        over: super::GuessOver<'_>,
+    ) -> Result<Vec<u32>, SwarmError> {
+        self.paced(rows_read(context, guesses), || {
+            self.draft_unpaced(
+                target,
+                cache,
+                context,
+                anchor,
+                guesses,
+                kv_reserve,
+                for_the_owner,
+                over,
+            )
+        })
+    }
+
+    /// [`Self::draft`]'s forward, answered with each guess's `k` likeliest
+    /// words and their log-probabilities, likeliest first — a row's first is
+    /// the guess `draft` makes there (a tie to the smaller id on both). The
+    /// marginals a tree of guesses is grown from (#437: DDTree, arXiv
+    /// 2604.12989; `draft_tree::GrownTree::from_marginals`). Over the hot
+    /// rows and the reply's own words where `draft` reads them (#425 (b)); on
+    /// a card ranked there (`split::draft::likeliest_rows`), so only `k` pairs
+    /// a guess cross to the host. A guess with nothing finite stops the
+    /// drafter for the reply, as it does `draft`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_ranked(
+        &self,
+        target: &SplitModel,
+        cache: &mut BlockCache,
+        context: Option<&Tensor>,
+        anchor: u32,
+        guesses: usize,
+        kv_reserve: usize,
+        for_the_owner: bool,
+        over: super::GuessOver<'_>,
+        k: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>, SwarmError> {
+        self.paced(rows_read(context, guesses), || {
+            let guesses = guesses.min(self.block_size - 1);
+            if guesses == 0 || k == 0 {
+                return Ok(Vec::new());
+            }
+            let out = self.block_rows(
+                target,
+                cache,
+                context,
+                anchor,
+                guesses,
+                kv_reserve,
+                for_the_owner,
+            )?;
+            // DFlash 2: a row's first is its selector's pick, as `draft`
+            // guesses, so a tree's trunk is the selector's chain. Prior art:
+            // llama.cpp drafts DFlash 2 as a chain only (`common/speculative.cpp`,
+            // one draft a sequence); the branches here are the marginals'.
+            match self.selector.as_ref().filter(|_| dflash2_selector_on()) {
+                Some(selector) => {
+                    let rows = self.ranked(target, &out, over, k.max(selector.top_k))?;
+                    let picks = selector.pick(anchor, &rows, &out)?;
+                    Ok(with_picks_first(rows, &picks, k))
+                }
+                None => self.ranked(target, &out, over, k),
+            }
+        })
+    }
+
+    /// Each of a block's guess rows' (`out`) `k` likeliest words, likeliest
+    /// first, with their log-probabilities: over the hot rows and the reply's
+    /// own words where `over` names them and the head keeps hot rows (#425
+    /// (b)), else every word, ranked on a card where the rows are. What a
+    /// tree is grown from ([`Self::draft_ranked`], a DFlash 2 drafter's with
+    /// its selector's picks put first: [`with_picks_first`]) and what a
+    /// DFlash 2 selector chooses among ([`Self::draft`]). A guess with nothing finite
+    /// stops the drafter for the reply.
+    fn ranked(
+        &self,
+        target: &SplitModel,
+        out: &Tensor,
+        over: super::GuessOver<'_>,
+        k: usize,
+    ) -> Result<super::draft::RankedRows, SwarmError> {
+        let ranked =
+            if matches!(over, super::GuessOver::HotAnd(_)) && target.mtp_hot_rows().is_some() {
+                target.mtp_ranked(out, over, k)?
+            } else {
+                let logits = self.block_logits(target, out)?;
+                let rows = logits
+                    .squeeze(0)
+                    .map_err(|e| SwarmError::Internal(format!("block drafter logits: {e}")))?;
+                super::draft::likeliest_rows(&rows, k)?
+            };
+        ranked.ok_or_else(|| {
+            SwarmError::Internal("block drafter: a guess's scores are not finite".into())
+        })
+    }
+
+    /// `work` as one paced step (`inference::pace`, #440 step 4), judged as a
+    /// card step by the `rows` it reads (#146 (4)): the context it takes in
+    /// and the block. Every weight of the drafter is on its own device.
+    fn paced<T>(&self, rows: usize, work: impl FnOnce() -> T) -> T {
+        let step = crate::inference::pace::Step::begin(crate::inference::pace::CardStep::of(
+            rows,
+            self.device.is_cuda(),
+        ));
+        let out = work();
+        step.end(
+            || {
+                let _ = self.device.synchronize();
+            },
+            || false,
+        );
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_unpaced(
+        &self,
+        target: &SplitModel,
+        cache: &mut BlockCache,
+        context: Option<&Tensor>,
+        anchor: u32,
+        guesses: usize,
+        kv_reserve: usize,
+        for_the_owner: bool,
+        over: super::GuessOver<'_>,
+    ) -> Result<Vec<u32>, SwarmError> {
+        let err = |what: &'static str| {
+            move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
+        };
+        let guesses = guesses.min(self.block_size - 1);
+        if guesses == 0 {
+            return Ok(Vec::new());
+        }
+        let out = self.block_rows(
+            target,
+            cache,
+            context,
+            anchor,
+            guesses,
+            kv_reserve,
+            for_the_owner,
+        )?;
+        // DFlash 2: each guess is chosen among its row's likeliest words by
+        // its selector, after the guess before it.
+        if let Some(selector) = self.selector.as_ref().filter(|_| dflash2_selector_on()) {
+            let ranked = self.ranked(target, &out, over, selector.top_k)?;
+            return selector.pick(anchor, &ranked, &out);
+        }
+        // On the processor the guesses read the hot rows and the
+        // conversation's own words (#425 (b), FR-Spec), where the model's
+        // head keeps them: there the head read for every row was most of a
+        // draft (247 ms at 15 guesses on a 9B). The check reads every word,
+        // so the reply is the same; only a guess past them is lost.
+        if matches!(over, super::GuessOver::HotAnd(_)) && target.mtp_hot_rows().is_some() {
+            return target.mtp_guesses(&out, over);
+        }
+        let logits = self.block_logits(target, &out)?;
+        // On a card the guesses are picked there, so only their ids cross
+        // to the host (llama.cpp samples a draft on the device too): the
+        // ONE greedy pick, the first of equal maxima. A score that is not
+        // finite stops the drafter for the reply.
+        #[cfg(feature = "candle-cuda")]
+        if logits.device().is_cuda() {
+            let rows = logits.squeeze(0).map_err(err("logits"))?;
+            return crate::inference::tree_rank::greedy_picks(&rows)
+                .map_err(err("guesses picked on the card"))?
+                .ok_or_else(|| {
+                    SwarmError::Internal("block drafter: a guess's scores are not finite".into())
+                });
+        }
+        let rows: Vec<Vec<f32>> = logits
+            .to_dtype(DType::F32)
+            .and_then(|l| l.squeeze(0))
+            .and_then(|l| l.to_vec2())
+            .map_err(err("logits"))?;
+        Ok(rows
+            .iter()
+            .map(|row| crate::inference::sampling::argmax(row))
+            .collect())
+    }
+
+    /// Every word's score at each of a block's guesses, `[1, guesses,
+    /// vocabulary]`, from the same forward and head [`Self::draft`] reads
+    /// with every word — for a probe that ranks the outcomes a check could
+    /// reach (#436), never a reply.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_scores(
+        &self,
+        target: &SplitModel,
+        cache: &mut BlockCache,
+        context: Option<&Tensor>,
+        anchor: u32,
+        guesses: usize,
+        kv_reserve: usize,
+    ) -> Result<Tensor, SwarmError> {
+        let guesses = guesses.min(self.block_size - 1);
+        let out = self.block_rows(target, cache, context, anchor, guesses, kv_reserve, false)?;
+        self.block_logits(target, &out)
+    }
+
+    /// The target's head over a block's rows: moved beside it first where
+    /// the drafter sits elsewhere (system memory beside a card's head hands
+    /// it the rows, a few hundred KB — llama.cpp's copy between backends);
+    /// a split's first segment reads the head it borrowed.
+    fn block_logits(&self, target: &SplitModel, out: &Tensor) -> Result<Tensor, SwarmError> {
+        let err = |what: &'static str| {
+            move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
+        };
+        let out = if out.device().same_device(target.device()) {
+            out.clone()
+        } else {
+            out.to_device(target.device())
+                .map_err(err("block to the output head"))?
+        };
+        match (&target.output, &target.drafter_head) {
+            (None, Some(head)) => head.forward(&out).map_err(err("output head")),
+            _ => target.logits_from(&out),
+        }
+    }
+
+    /// The block's forward: `context` into the cache's next positions, then
+    /// `[anchor, mask × guesses]` through every layer and the output norm —
+    /// the guesses' rows `[1, guesses, hidden]`, before any head reads
+    /// them. The block's own keys are cut from the cache whatever the
+    /// forward did; the context rows stay.
+    #[allow(clippy::too_many_arguments)]
+    fn block_rows(
+        &self,
+        target: &SplitModel,
+        cache: &mut BlockCache,
+        context: Option<&Tensor>,
+        anchor: u32,
+        guesses: usize,
+        kv_reserve: usize,
+        for_the_owner: bool,
+    ) -> Result<Tensor, SwarmError> {
+        let err = |what: &'static str| {
+            move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
+        };
+        let n_ctx = context
+            .map_or(Ok(0), |c| c.dim(1))
+            .map_err(err("context"))?;
+        let rows = guesses + 1;
+        let start = cache.len + n_ctx;
+        if start + rows > BLOCK_MOST_POSITIONS {
+            return Err(SwarmError::Internal(format!(
+                "block drafter: its cache would pass {BLOCK_MOST_POSITIONS} positions"
+            )));
+        }
+        if cache.kv.len() != self.layers.len() {
+            cache.kv.resize_with(self.layers.len(), || None);
+        }
+        let ids: Vec<i64> = std::iter::once(i64::from(anchor))
+            .chain(std::iter::repeat_n(i64::from(self.mask_token), guesses))
+            .collect();
+        let embedded = target
+            .embed_ids(&ids)?
+            .to_device(&self.device)
+            .and_then(|t| t.to_dtype(DType::F32))
+            .map_err(err("block embedding"))?;
+        let ctx = context
+            .map(|c| c.to_device(&self.device))
+            .transpose()
+            .map_err(err("context"))?;
+        let base = cache.len;
+        let out = crate::inference::cpu_pools::in_phase_pool(
+            rows + n_ctx,
+            1,
+            for_the_owner,
+            false,
+            || {
+                let mut x = embedded;
+                for (layer, kv) in self.layers.iter().zip(cache.kv.iter_mut()) {
+                    x = self
+                        .layer_forward(layer, &x, ctx.as_ref(), base, kv, kv_reserve)
+                        .map_err(err("layer"))?;
+                }
+                self.norm
+                    .forward(&x)
+                    .and_then(|x| x.narrow(1, 1, guesses))
+                    .map_err(err("output norm"))
+            },
+        );
+        // The block's own keys go, the context rows stay — whatever the
+        // forward did.
+        for kv in cache.kv.iter_mut().flatten() {
+            kv.truncate(start);
+        }
+        cache.len = start;
+        out
+    }
+}
+
+/// A drafter's widths, read off its header: the ONE reading, by
+/// [`BlockDrafter::load`] and by what it is charged ([`charged`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrafterShape {
+    hidden: usize,
+    n_layers: usize,
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+}
+
+impl DrafterShape {
+    /// The widths, or the key a drafter must carry and this header does not.
+    fn read(ct: &gguf_file::Content) -> Result<Self, String> {
+        let num = |key: &str| ct.metadata.get(&format!("dflash.{key}")).and_then(meta_u32);
+        let need = |key: &str| {
+            num(key)
+                .map(|v| v as usize)
+                .ok_or_else(|| format!("no dflash.{key}"))
+        };
+        let hidden = need("embedding_length")?;
+        let n_head = need("attention.head_count")?;
+        Ok(Self {
+            hidden,
+            n_layers: need("block_count")?,
+            n_head,
+            n_kv_head: need("attention.head_count_kv")?,
+            head_dim: num("attention.key_length").map_or(hidden / n_head.max(1), |d| d as usize),
+        })
+    }
+
+    /// Its cache at its longest ([`BLOCK_MOST_POSITIONS`]): keys and values,
+    /// f32, every layer.
+    fn cache_at_longest(&self) -> u64 {
+        (self.n_layers as u64)
+            .saturating_mul(2 * 4 * BLOCK_MOST_POSITIONS as u64)
+            .saturating_mul(self.n_kv_head as u64)
+            .saturating_mul(self.head_dim as u64)
+    }
+}
+
+/// What a drafter is charged when attached: every tensor in its file and its
+/// cache at its longest. The ONE figure — weighed off the header before any
+/// weight is loaded ([`charged_in`]) and kept as [`BlockDrafter::bytes`] after
+/// — so the device chosen before the load is the one the rule after it keeps.
+/// Weighed apart (the weights alone before, the cache added after), a drafter
+/// whose weights fitted its card and whose cache did not was loaded there,
+/// refused, and never offered system memory: Qwen3.5-9B's 1,309 MB of weights
+/// and 384 MB of cache beside 1,715 MB a card had left (#451, 2026-11-14).
+/// llama.cpp's `common/fit.cpp` likewise sizes a load's weights AND its
+/// context before it places anything.
+fn charged(ct: &gguf_file::Content, shape: &DrafterShape) -> u64 {
+    ct.tensor_infos
+        .values()
+        .map(super::tensor_byte_size)
+        .fold(0u64, u64::saturating_add)
+        .saturating_add(shape.cache_at_longest())
+}
+
+/// [`charged`] for the drafter file at `path`, read off its header alone.
+/// `None` where the header cannot be read or lacks a width (the load then
+/// says why).
+fn charged_in(path: &Path) -> Option<u64> {
+    let file = std::fs::File::open(path).ok()?;
+    let ct = gguf_file::Content::read(&mut std::io::BufReader::new(file)).ok()?;
+    let shape = DrafterShape::read(&ct).ok()?;
+    Some(charged(&ct, &shape))
+}
+
+/// What the block drafter in `dir` takes off the device of a split's first
+/// segment, for the PLANNER (#481 (3)): [`charged`] off its header, plus the
+/// output head it borrows there (`head_bytes`: `output.weight`'s size, 0 where
+/// the head is the token table the segment holds) — the figure
+/// `SplitModel::attach_block_drafter` weighs, so a plan leaving this room is
+/// one the worker attaches the drafter beside. `None` where there is no
+/// drafter, it is switched off ([`block_drafter_on`]) or its header cannot be
+/// read.
+pub(crate) fn charged_beside_a_first_segment(dir: &Path, head_bytes: u64) -> Option<u64> {
+    if !block_drafter_on() {
+        return None;
+    }
+    charged_in(&dir.join(BLOCK_DRAFTER_FILE)).map(|b| b.saturating_add(head_bytes))
+}
+
+/// May a drafter taking `takes` bytes come off a conversation `budget`?
+/// Only while one conversation of the context memory is planned for
+/// (`one_conversation`, at [`SplitModel::planned_seq_len`] — never the ceiling
+/// a node accepts, #608) still fits in what is left; an unknown budget refuses
+/// nothing ([`SplitModel::attach_block_drafter`]).
+pub(super) fn fits_beside_one_conversation(
+    budget: Option<u64>,
+    takes: u64,
+    one_conversation: u64,
+) -> bool {
+    budget.is_none_or(|b| takes.saturating_add(one_conversation) <= b)
+}
+
+/// Where a block drafter's weights go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrafterHome {
+    /// The model's own device.
+    OwnDevice,
+    /// System memory, beside a card/processor split whose card has no room.
+    SystemMemory,
+    /// Neither.
+    NoRoom,
+}
+
+/// Where a drafter that `takes` bytes goes (2026-11-14): the model's device
+/// while one conversation (`device.1`) still fits beside it in that budget
+/// (`device.0`) — else, where `system` is offered (a whole model split
+/// between a card and the processor, [`block_drafter_in_system_memory_on`]),
+/// system memory, under the same rule against the processor-held layers'
+/// budget and conversation, which must be KNOWN: a new placement in the
+/// machine's memory is never unchecked. llama.cpp places a draft model on
+/// devices of its own (`--spec-draft-device`, `--spec-draft-ngl auto`); a 27B
+/// on a 12 GB card had no room for its 1.85 GB drafter, and its machine had.
+fn drafter_home(
+    takes: u64,
+    device: (Option<u64>, u64),
+    system: Option<(Option<u64>, u64)>,
+) -> DrafterHome {
+    if fits_beside_one_conversation(device.0, takes, device.1) {
+        return DrafterHome::OwnDevice;
+    }
+    match system {
+        Some((Some(budget), one)) if takes.saturating_add(one) <= budget => {
+            DrafterHome::SystemMemory
+        }
+        _ => DrafterHome::NoRoom,
+    }
+}
+
+impl SplitModel {
+    /// Attach the block drafter in `dir` ([`BLOCK_DRAFTER_FILE`]), where
+    /// there is one and the switch is on. What it takes — its weights, its
+    /// cache at its longest and, beside a split's first segment, the output
+    /// head it borrows — comes off this model's conversation budget for its
+    /// device, and it is attached only while ONE conversation of the model's
+    /// whole context still fits in what is left: vLLM's rule, which sizes
+    /// the cache from what every model's weights leave and refuses only where
+    /// one `max_model_len` sequence would not fit
+    /// (`_check_enough_kv_cache_memory`). The guess head's quarter refused
+    /// this 1.7 GB drafter beside a 9B's first segment on a 16 GB machine
+    /// (6.1 GB budget) that had room for 137K positions beside it. Not
+    /// attached, the borrowed head goes too. A file that cannot be used is
+    /// logged and left; the model serves without it.
+    /// A whole model on the processor with its own guess head: there the head
+    /// writes faster than a block drafter beside it — a block's draft costs
+    /// 25-105 ms and its 16-position check ~4 steps, where the head guesses at
+    /// ~6 ms a word (Qwen3.5-4B Q4_K_M, 8 threads: drafter on 16.8-19.0 /
+    /// 16.8-17.8 / 11.1-11.7 / 14.5-17.2 tok/s on a palindrome, a BST class, a
+    /// story and a hash map against 16.0-18.0 / 17.0-19.2 / 11.9-12.2 /
+    /// 15.6-19.4 without it; `~/rig428/cpu2`, 2026-11-08 night). A split's first
+    /// segment, a card, or a model without a guess head keep the drafter.
+    fn head_guesses_better_here(&self) -> bool {
+        self.mtp.is_some()
+            && self.output.is_some()
+            && self.layer_start == 0
+            && self.layer_end == self.total_layers
+            && self.device().is_cpu()
+    }
+
+    pub(crate) fn attach_block_drafter(&mut self, dir: &Path) {
+        self.block_drafter_state = self.try_attach_block_drafter(dir);
+    }
+
+    /// Whether a block drafter sits beside these layers, and if not, why —
+    /// the word a hand-off's last frame carries (`HowGuessed::block_drafter`).
+    pub(crate) fn block_drafter_state(&self) -> swarmllm_types::BlockDrafterState {
+        self.block_drafter_state
+    }
+
+    /// [`Self::attach_block_drafter`]'s work, answering what came of it.
+    fn try_attach_block_drafter(&mut self, dir: &Path) -> swarmllm_types::BlockDrafterState {
+        use swarmllm_types::BlockDrafterState;
+        // A guess head beside a split's first segment keeps the output head
+        // it reads, charged before any drafter, which then shares it.
+        let head_charged = self.keep_the_split_guess_head();
+        let path = dir.join(BLOCK_DRAFTER_FILE);
+        let head_here = self.output.is_some() || self.drafter_head.is_some();
+        let refused = if !block_drafter_on() {
+            Some(BlockDrafterState::Off)
+        } else if self.layer_start != 0 || !head_here {
+            Some(BlockDrafterState::NotThisSegment)
+        } else if !path.is_file() {
+            Some(BlockDrafterState::NotHeld)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            // A drafter file here that a first segment cannot read: the part
+            // holding the output head is not held here whole (`shards`), so
+            // nothing would say why no block was ever guessed.
+            if refused == BlockDrafterState::NotThisSegment && path.is_file() {
+                tracing::info!(
+                    layers = format!("[{}..{})", self.layer_start, self.layer_end),
+                    "block drafter not attached: the model's output head is not held here \
+                     whole beside this first segment"
+                );
+            }
+            self.drop_drafter_head();
+            return refused;
+        }
+        if self.head_guesses_better_here() && !block_drafter_on_the_processor_anyway() {
+            tracing::info!(
+                "block drafter not attached: on the processor this model's own guess head writes faster"
+            );
+            self.drop_drafter_head();
+            return BlockDrafterState::HeadWritesFaster;
+        }
+        // What it is charged is known off its header before any weight is
+        // loaded ([`charged`]: its weights AND its cache, the figure the rule
+        // below weighs, which only hot rows can raise — and only on the
+        // processor, never beside a card): a device it does not fit beside one
+        // conversation is never handed it, and a card that cannot hold it
+        // hands it to system memory BEFORE the load, where that is offered.
+        // Loaded first, Qwen3.6-27B's 1.85 GB drafter beside the 27 of 64
+        // layers a 12 GB card held ran the card out of memory on every load
+        // (field report v0.3.280, 2026-11-11). Prior art: llama.cpp's
+        // `common/fit.cpp` sizes what a load takes before it allocates.
+        let mut home = DrafterHome::OwnDevice;
+        if let Some(drafter_charged) = charged_in(&path) {
+            let takes = drafter_charged.saturating_add(if head_charged {
+                0
+            } else {
+                self.drafter_head_bytes
+            });
+            let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
+            home = drafter_home(
+                takes,
+                (self.kv_budget_bytes, one_conversation),
+                self.drafter_may_sit_in_system_memory(),
+            );
+            if home == DrafterHome::NoRoom {
+                tracing::info!(
+                    mb = takes >> 20,
+                    budget_mb = ?self.kv_budget_bytes.map(|b| b >> 20),
+                    one_conversation_mb = one_conversation >> 20,
+                    system_memory = ?self.drafter_may_sit_in_system_memory()
+                        .map(|(b, one)| (b.map(|b| b >> 20), one >> 20)),
+                    "block drafter not attached: it does not fit beside one conversation \
+                     of this model on its device"
+                );
+                self.drop_drafter_head();
+                return BlockDrafterState::NoRoom;
+            }
+        }
+        let device = match home {
+            DrafterHome::SystemMemory => Device::Cpu,
+            _ => self.device.clone(),
+        };
+        let drafter = match BlockDrafter::load(&path, self, &device) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::warn!(error = %e, "block drafter not attached");
+                self.drop_drafter_head();
+                return BlockDrafterState::FailedToLoad;
+            }
+        };
+        // The head's first rows, where the drafter reads it on the processor
+        // and no guess head keeps them (`SplitModel::drafter_hot`).
+        let hot = if self.mtp_hot_rows().is_some() {
+            None
+        } else {
+            let head = self.output.as_ref().or(self.drafter_head.as_ref());
+            match head.and_then(|h| super::mtp::hot_rows_for(Some(h), false).map(|r| (h, r))) {
+                Some((h, (rows, bytes))) => {
+                    match super::mtp::head_rows(h, super::mtp::HeadRows::First(rows)) {
+                        Ok(rows) => Some((rows, bytes)),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "block drafter: reads every word");
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
+        };
+        let hot_bytes = hot.as_ref().map_or(0, |(_, bytes)| *bytes);
+        let head_bytes = if head_charged {
+            0
+        } else {
+            self.drafter_head_bytes
+        };
+        let takes = drafter
+            .bytes
+            .saturating_add(head_bytes)
+            .saturating_add(hot_bytes);
+        // The drafter and the head it borrows sit on the model's own device
+        // (`BlockDrafter::load`): its budget pays — or, for a drafter in
+        // system memory beside a card/processor split, the split's
+        // processor-side one (`host_kv_budget_bytes`), which must be known.
+        let in_system_memory = home == DrafterHome::SystemMemory;
+        let planned = self.planned_seq_len();
+        let (budget, growth) = if in_system_memory {
+            (&mut self.host_kv_budget_bytes, &self.host_kv_growth)
+        } else {
+            (&mut self.kv_budget_bytes, &self.kv_growth)
+        };
+        let one_conversation = growth.bytes_for(planned);
+        let fits = (!in_system_memory || budget.is_some())
+            && fits_beside_one_conversation(*budget, takes, one_conversation);
+        if fits {
+            if let Some(b) = budget.as_mut() {
+                *b -= takes;
+            }
+        }
+        tracing::info!(
+            mb = takes >> 20,
+            head_mb = self.drafter_head_bytes >> 20,
+            hot_rows_mb = hot_bytes >> 20,
+            budget_left_mb = ?budget.map(|b| b >> 20),
+            one_conversation_mb = one_conversation >> 20,
+            layers = drafter.layers.len(),
+            block = drafter.block_size,
+            target_layers = ?drafter.target_layers,
+            rule = ?drafter.rule,
+            in_system_memory,
+            attached = fits,
+            "block drafter (#428)"
+        );
+        if fits {
+            self.block_drafter = Some(std::sync::Arc::new(drafter));
+            self.drafter_hot = hot.map(|(rows, _)| rows);
+            if in_system_memory {
+                BlockDrafterState::AttachedInSystemMemory
+            } else {
+                BlockDrafterState::Attached
+            }
+        } else {
+            self.drop_drafter_head();
+            BlockDrafterState::NoRoom
+        }
+    }
+
+    /// Whether a drafter the card has no room for may sit in system memory,
+    /// and if so the processor-held layers' budget and one conversation's
+    /// cache there ([`drafter_home`]): a WHOLE model (its own head here, none
+    /// borrowed) split between a card and the processor, with the switch on.
+    fn drafter_may_sit_in_system_memory(&self) -> Option<(Option<u64>, u64)> {
+        (block_drafter_in_system_memory_on()
+            && self.device.is_cuda()
+            && self.output.is_some()
+            && self.drafter_head.is_none()
+            && self.host_kv_growth.per_position() > 0)
+            .then(|| {
+                (
+                    self.host_kv_budget_bytes,
+                    self.host_kv_growth.bytes_for(self.planned_seq_len()),
+                )
+            })
+    }
+
+    /// The output head a split's first segment read for its drafter, given
+    /// back where no drafter is attached — unless a guess head beside the
+    /// segment reads it ([`Self::keep_the_split_guess_head`]).
+    fn drop_drafter_head(&mut self) {
+        self.drafter_hot = None;
+        if self.split_head_reads_layer().is_some() {
+            return;
+        }
+        self.drafter_head = None;
+        self.drafter_head_bytes = 0;
+    }
+
+    /// A guess head beside a split's first segment (#425 (a)) keeps the output
+    /// head it reads (`drafter_head`) and, on the processor, that head's first
+    /// rows (`MtpHead::hot`, #425 (b)), charged to the model's own budget while
+    /// one conversation of its whole context still fits beside them — the block
+    /// drafter's rule (`fits_beside_one_conversation`). Without the head, or
+    /// past that, the guess head goes. `true` where the borrowed head stays,
+    /// charged.
+    fn keep_the_split_guess_head(&mut self) -> bool {
+        if self.split_head_reads_layer().is_none() {
+            return false;
+        }
+        let Some(head) = self.drafter_head.as_ref() else {
+            tracing::info!(
+                "guess head beside the split's first segment not kept: the output head could not be read"
+            );
+            self.mtp = None;
+            return false;
+        };
+        let on_card = self.mtp.as_ref().is_some_and(|m| m.device.is_cuda());
+        let hot = match super::mtp::hot_rows_for(Some(head), on_card) {
+            Some((rows, bytes)) => {
+                match super::mtp::head_rows(head, super::mtp::HeadRows::First(rows)) {
+                    Ok(rows) => Some((rows, bytes)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "guess head beside the first segment: reads every word");
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        let hot_bytes = hot.as_ref().map_or(0, |(_, bytes)| *bytes);
+        let takes = self.drafter_head_bytes.saturating_add(hot_bytes);
+        let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
+        // Read into the machine's memory beside its block (#485), it is
+        // weighed there: against the processor-held layers' budget and one
+        // conversation of theirs where the segment has them; a segment wholly
+        // on its card weighed it with its block at load
+        // (`mtp::split_head_home`).
+        let in_system_memory = self.split_head_reads_from_system_memory();
+        let fits = if in_system_memory {
+            fits_beside_one_conversation(
+                self.host_kv_budget_bytes,
+                takes,
+                self.host_kv_growth.bytes_for(self.planned_seq_len()),
+            )
+        } else {
+            fits_beside_one_conversation(self.kv_budget_bytes, takes, one_conversation)
+        };
+        if fits {
+            let budget = if in_system_memory {
+                self.host_kv_budget_bytes.as_mut()
+            } else {
+                self.kv_budget_bytes.as_mut()
+            };
+            if let Some(b) = budget {
+                *b = b.saturating_sub(takes);
+            }
+        }
+        tracing::info!(
+            head_mb = self.drafter_head_bytes >> 20,
+            hot_rows_mb = hot_bytes >> 20,
+            on_card,
+            in_system_memory,
+            reads_layer = ?self.split_head_reads_layer(),
+            budget_left_mb = ?self.kv_budget_bytes.map(|b| b >> 20),
+            one_conversation_mb = one_conversation >> 20,
+            kept = fits,
+            "guess head beside the split's first segment (#425 (a))"
+        );
+        if !fits {
+            self.mtp = None;
+            return false;
+        }
+        if let (Some(m), Some((rows, _))) = (self.mtp.as_mut(), hot) {
+            m.hot = Some(rows);
+        }
+        true
+    }
+
+    pub(crate) fn block_drafter(&self) -> Option<&BlockDrafter> {
+        self.block_drafter.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Gemma 4 drafter states the √hidden its block is embedded at and
+    /// its target's cap (Anbeeld's `gemma4-12B-it-DFlash-Q8_0.gguf`,
+    /// llama.cpp's converter since PR #29802: 61.967735 and 30): beside the
+    /// Gemma target whose lookup and head apply exactly those, it runs; beside
+    /// a target that scales by 1 or caps elsewhere, the block would be read at
+    /// the wrong size, so it is refused by name. A Qwen drafter (no figures)
+    /// runs beside its target as before.
+    #[test]
+    fn a_drafter_runs_where_its_scales_are_its_targets_own() {
+        let gemma4_12b = DrafterFigures {
+            embedding_scale: Some(61.967_735),
+            final_softcap: Some(30.0),
+            logit_scale: None,
+        };
+        let gemma_lookup = 3840f64.sqrt();
+        assert_eq!(gemma4_12b.refusal_beside(gemma_lookup, Some(30.0)), None);
+        let refused = |why: Option<String>, key: &str| {
+            assert!(
+                why.as_deref().is_some_and(|w| w.contains(key)),
+                "{key}: {why:?}"
+            )
+        };
+        refused(
+            gemma4_12b.refusal_beside(1.0, Some(30.0)),
+            "embedding_scale",
+        );
+        refused(
+            gemma4_12b.refusal_beside(4096f64.sqrt(), Some(30.0)),
+            "embedding_scale",
+        );
+        refused(gemma4_12b.refusal_beside(gemma_lookup, None), "softcapping");
+        refused(
+            gemma4_12b.refusal_beside(gemma_lookup, Some(50.0)),
+            "softcapping",
+        );
+        // A file naming no scale is embedded as its target embeds; a cap of
+        // 0 is no cap.
+        let unstated = DrafterFigures::default();
+        assert_eq!(unstated.refusal_beside(1.0, None), None);
+        assert_eq!(unstated.refusal_beside(gemma_lookup, Some(30.0)), None);
+        let no_cap = DrafterFigures {
+            final_softcap: Some(0.0),
+            ..DrafterFigures::default()
+        };
+        assert_eq!(no_cap.refusal_beside(1.0, None), None);
+        let scaled_logits = DrafterFigures {
+            logit_scale: Some(0.5),
+            ..DrafterFigures::default()
+        };
+        refused(scaled_logits.refusal_beside(1.0, None), "logit_scale");
+    }
+
+    /// A drafter its card has no room for goes to system memory only where
+    /// that is offered and its budget is KNOWN and holds it beside one
+    /// conversation of the processor-held layers; the card is asked first.
+    /// The shape: a 27B on a 12 GB card, the 1.85 GB drafter.
+    #[test]
+    fn a_drafter_the_card_cannot_hold_goes_to_system_memory_only_where_it_fits() {
+        const MB: u64 = 1 << 20;
+        let takes = 1_900 * MB;
+        let card_full = (Some(1_000 * MB), 600 * MB);
+        let card_room = (Some(4_000 * MB), 600 * MB);
+        let machine = Some((Some(9_000 * MB), 3_000 * MB));
+        assert_eq!(
+            drafter_home(takes, card_room, machine),
+            DrafterHome::OwnDevice
+        );
+        assert_eq!(
+            drafter_home(takes, card_full, machine),
+            DrafterHome::SystemMemory
+        );
+        // Not offered (a model on one device, the switch off): as before.
+        assert_eq!(drafter_home(takes, card_full, None), DrafterHome::NoRoom);
+        // Offered, but the machine's budget is unknown: never unchecked.
+        assert_eq!(
+            drafter_home(takes, card_full, Some((None, 3_000 * MB))),
+            DrafterHome::NoRoom
+        );
+        // Offered, and one conversation would not fit beside it there.
+        assert_eq!(
+            drafter_home(takes, card_full, Some((Some(4_000 * MB), 3_000 * MB))),
+            DrafterHome::NoRoom
+        );
+    }
+
+    /// What a drafter is charged before its load is what it is charged after:
+    /// its tensors AND its cache at its longest, read off the header. Weighed
+    /// as its weights alone, Qwen3.5-9B's drafter (1,309 MB, 6 layers of 8 KV
+    /// heads × 128) fitted a card with 1,715 MB left beside a 192 MB
+    /// conversation, was loaded there, refused once its 384 MB cache joined,
+    /// and never offered system memory (#451's probe, 2026-11-14).
+    #[test]
+    fn a_drafter_is_charged_its_cache_before_it_is_placed() {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        use gguf_file::Value;
+        const MB: u64 = 1 << 20;
+        let md: Vec<(&str, Value)> = vec![
+            ("general.architecture", Value::String("dflash".into())),
+            ("dflash.embedding_length", Value::U32(4096)),
+            ("dflash.block_count", Value::U32(6)),
+            ("dflash.attention.head_count", Value::U32(32)),
+            ("dflash.attention.head_count_kv", Value::U32(8)),
+            ("dflash.attention.key_length", Value::U32(128)),
+        ];
+        let refs: Vec<(&str, &Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
+        let weight = QTensor::quantize(
+            &Tensor::zeros((4, 64), candle_core::DType::F32, &Device::Cpu).unwrap(),
+            GgmlDType::F32,
+        )
+        .unwrap();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut buf, &refs, &[("fc.weight", &weight)]).unwrap();
+        buf.set_position(0);
+        let ct = gguf_file::Content::read(&mut buf).unwrap();
+        let shape = DrafterShape::read(&ct).unwrap();
+        assert_eq!(shape.cache_at_longest(), 384 * MB);
+        assert_eq!(charged(&ct, &shape), 4 * 64 * 4 + 384 * MB);
+
+        // The probe's figures: the card is refused it, system memory takes it.
+        let weights = 1_309 * MB;
+        let card = (Some(1_715 * MB), 192 * MB);
+        let machine = Some((Some(9_000 * MB), 1_000 * MB));
+        let takes = weights + shape.cache_at_longest();
+        assert_eq!(
+            drafter_home(takes, card, machine),
+            DrafterHome::SystemMemory
+        );
+        // Its weights alone chose the card the check after the load refused.
+        assert_eq!(drafter_home(weights, card, machine), DrafterHome::OwnDevice);
+        assert!(!fits_beside_one_conversation(card.0, takes, card.1));
+
+        // A header without a width charges nothing it cannot read.
+        let bare = [("general.architecture", Value::String("dflash".into()))];
+        let refs: Vec<(&str, &Value)> = bare.iter().map(|(k, v)| (*k, v)).collect();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut buf, &refs, &[]).unwrap();
+        buf.set_position(0);
+        let ct = gguf_file::Content::read(&mut buf).unwrap();
+        assert_eq!(
+            DrafterShape::read(&ct),
+            Err("no dflash.embedding_length".to_string())
+        );
+    }
+
+    /// The drafter comes off the conversation budget while one conversation
+    /// of the model's context still fits beside it — the case that refused
+    /// it under the guess head's quarter: Qwen3.5-9B's first segment on a
+    /// 16 GB machine, 6,069 MB of budget, the drafter and its borrowed head
+    /// 2,527 MB, 8,192 positions at 32 KB.
+    #[test]
+    fn a_drafter_takes_room_while_one_whole_conversation_still_fits() {
+        const MB: u64 = 1 << 20;
+        let one = 8_192 * 32 * 1024;
+        assert!(fits_beside_one_conversation(
+            Some(6_069 * MB),
+            2_527 * MB,
+            one
+        ));
+        assert!(fits_beside_one_conversation(
+            Some(2_527 * MB + one),
+            2_527 * MB,
+            one
+        ));
+        assert!(!fits_beside_one_conversation(
+            Some(2_527 * MB + one - 1),
+            2_527 * MB,
+            one
+        ));
+        assert!(!fits_beside_one_conversation(
+            Some(2_000 * MB),
+            2_527 * MB,
+            0
+        ));
+        assert!(fits_beside_one_conversation(None, u64::MAX, u64::MAX));
+    }
+
+    /// Deterministic values in (−1, 1) for a test's tensors.
+    fn values(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// The convolution is llama.cpp's `build_dflash2_conv`, read off its
+    /// flat ggml indices: `coeffs` `{G, K, 2, n_tok}` (`g + G·(tap + K·side)`
+    /// a token), repeated over each group's channels (channel `i + gs·g`),
+    /// plus `base` `{C, K, 2}` at `c + C·tap + C·K·side`; tap `t` multiplies
+    /// the row `t` before, zero before the block — for both sides, at several
+    /// kernels, block lengths and group sizes, against our tensor ops.
+    #[test]
+    fn a_dynamic_convolution_is_llama_cpps() -> candle_core::Result<()> {
+        let dev = Device::Cpu;
+        for &(kernel, group, hidden, rows) in &[
+            (2usize, 4usize, 8usize, 5usize),
+            (2, 16, 32, 8),
+            (3, 2, 6, 4),
+            (3, 4, 8, 2),
+            (1, 8, 8, 3),
+        ] {
+            let groups = hidden / group;
+            let x = values(rows * hidden, 1 + kernel as u64);
+            let dynamic = values(rows * 2 * kernel * groups, 7 + hidden as u64);
+            let base = values(2 * kernel * hidden, 13 + rows as u64);
+            let xt = Tensor::from_slice(&x, (1, rows, hidden), &dev)?;
+            let dt = Tensor::from_slice(&dynamic, (1, rows, 2 * kernel * groups), &dev)?;
+            let bt = Tensor::from_slice(&base, (2, kernel, hidden), &dev)?;
+            for side in 0..2 {
+                let got: Vec<f32> = convolve(&xt, &dt, &bt, kernel, group, side)?
+                    .flatten_all()?
+                    .to_vec1()?;
+                for p in 0..rows {
+                    for c in 0..hidden {
+                        let (g, i) = (c / group, c % group);
+                        let mut want = 0f32;
+                        for tap in 0..kernel {
+                            let coeff = dynamic
+                                [p * 2 * kernel * groups + g + groups * (tap + kernel * side)];
+                            let weight = coeff
+                                + base[(i + group * g) + hidden * tap + hidden * kernel * side];
+                            let earlier = if p >= tap {
+                                x[(p - tap) * hidden + c]
+                            } else {
+                                0.0
+                            };
+                            want += weight * earlier;
+                        }
+                        let have = got[p * hidden + c];
+                        assert!(
+                            (have - want).abs() <= 1e-5,
+                            "kernel {kernel} group {group} side {side} row {p} channel {c}: {have} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The walk is llama.cpp's: the whole `k × k` lattice as
+    /// `build_dflash2_selector` packs it (position 1 against the anchor,
+    /// repeated over every predecessor; the rest against the row before's
+    /// candidates; `score[s][q] = succ[cand_s]·(pred[q] ⊙ gate) + unary[s]`),
+    /// walked as `common/speculative.cpp` does — from predecessor 0, each
+    /// position's best successor (`std::max_element`, the first of equal
+    /// maxima) the next one's predecessor. A tie is planted to show the first
+    /// is kept.
+    #[test]
+    fn the_selectors_walk_is_llama_cpps() -> Result<(), SwarmError> {
+        let (words, rank, k, positions) = (40usize, 8usize, 4usize, 6usize);
+        let prev_book = values(words * rank, 3);
+        let next_book = values(words * rank, 5);
+        let row = |book: &[f32], w: u32| book[w as usize * rank..(w as usize + 1) * rank].to_vec();
+        for seed in 0..20u64 {
+            let picks = values(positions * k, 100 + seed);
+            let ranked: Vec<Vec<(u32, f32)>> = (0..positions)
+                .map(|p| {
+                    (0..k)
+                        .map(|s| {
+                            let w = ((picks[p * k + s] + 1.0) * 0.5 * words as f32) as u32;
+                            (w.min(words as u32 - 1), picks[p * k + s] * 3.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let gates: Vec<Vec<f32>> = (0..positions)
+                .map(|p| values(rank, 900 + seed * 31 + p as u64))
+                .collect();
+            let anchor = (seed % words as u64) as u32;
+            // llama.cpp's lattice, then its walk.
+            let mut predecessor = 0usize;
+            let mut want = Vec::new();
+            for p in 0..positions {
+                let preds: Vec<u32> = if p == 0 {
+                    vec![anchor]
+                } else {
+                    ranked[p - 1].iter().map(|c| c.0).collect()
+                };
+                let lattice: Vec<Vec<f32>> = (0..k)
+                    .map(|q| {
+                        let pred = row(&prev_book, preds[if preds.len() == 1 { 0 } else { q }]);
+                        (0..k)
+                            .map(|s| {
+                                let succ = row(&next_book, ranked[p][s].0);
+                                (0..rank)
+                                    .map(|r| succ[r] * pred[r] * gates[p][r])
+                                    .sum::<f32>()
+                                    + ranked[p][s].1
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let scores = &lattice[predecessor];
+                let best = scores
+                    .iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                        if v > bv {
+                            (i, v)
+                        } else {
+                            (bi, bv)
+                        }
+                    })
+                    .0;
+                predecessor = best;
+                want.push(ranked[p][best].0);
+            }
+            let got = selector_walk(
+                anchor,
+                &ranked,
+                &gates,
+                |w| Ok(row(&prev_book, w)),
+                |w| Ok(row(&next_book, w)),
+            )?;
+            assert_eq!(got, want, "seed {seed}");
+        }
+        // Two candidates tie: the first is kept, as `std::max_element` keeps it.
+        let ranked = vec![vec![(3u32, 1.0f32), (4, 1.0)]];
+        let flat = |_: u32| Ok(vec![0.0f32; rank]);
+        assert_eq!(
+            selector_walk(0, &ranked, &[vec![1.0; rank]], flat, flat)?,
+            vec![3]
+        );
+        Ok(())
+    }
+
+    /// A DFlash 2 tree's trunk is the selector's chain: each row's pick goes
+    /// first, wherever it ranked (past the tree's `k` too), and the rest keep
+    /// their rank order, cut to `k` — so `GrownTree::from_marginals` takes
+    /// the picks whole and offers siblings best first after them.
+    #[test]
+    fn a_dflash2_trees_trunk_is_the_selectors_chain() {
+        let rows = vec![
+            vec![(10, -0.1), (11, -0.5), (12, -1.0), (13, -2.0)],
+            vec![(20, -0.2), (21, -0.3), (22, -0.9), (23, -3.0)],
+            vec![(30, -0.1), (31, -0.4), (32, -0.6), (33, -0.7)],
+        ];
+        let first = with_picks_first(rows.clone(), &[10, 22, 33], 3);
+        assert_eq!(
+            first,
+            vec![
+                vec![(10, -0.1), (11, -0.5), (12, -1.0)],
+                vec![(22, -0.9), (20, -0.2), (21, -0.3)],
+                vec![(33, -0.7), (30, -0.1), (31, -0.4)],
+            ]
+        );
+        let tree = crate::inference::draft_tree::GrownTree::from_marginals(&first, 3, 3);
+        assert_eq!(tree.tokens, vec![10, 22, 33]);
+        assert_eq!(tree.parents, vec![None, Some(0), Some(1)]);
+    }
+
+    /// A codebook row read on its own is the row the whole table
+    /// dequantizes to — at Q8_0 (the published file's type) and f32.
+    #[test]
+    fn a_codebook_row_is_the_tables_row() -> Result<(), Box<dyn std::error::Error>> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let (words, rank) = (37usize, 64usize);
+        let table = Tensor::from_slice(&values(words * rank, 11), (words, rank), &Device::Cpu)?;
+        for dtype in [GgmlDType::Q8_0, GgmlDType::F32] {
+            let q = QTensor::quantize(&table, dtype)?;
+            let whole: Vec<Vec<f32>> = q.dequantize(&Device::Cpu)?.to_vec2()?;
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("codebook.gguf");
+            let mut out = std::fs::File::create(&path)?;
+            gguf_file::write(&mut out, &[], &[("selector_successor.weight", &q)])?;
+            drop(out);
+            let mut file = std::io::BufReader::new(std::fs::File::open(&path)?);
+            let ct = gguf_file::Content::read(&mut file)?;
+            let book = Codebook::read(&ct, &mut file, "selector_successor.weight", rank)?;
+            assert_eq!(book.words, words);
+            for (w, want) in whole.iter().enumerate() {
+                assert_eq!(&book.row(w as u32)?, want, "{dtype:?} word {w}");
+            }
+            assert!(book.row(words as u32).is_err(), "a word past the table");
+            assert!(
+                Codebook::read(&ct, &mut file, "selector_successor.weight", rank / 2).is_err(),
+                "a table whose rows are not the rank"
+            );
+        }
+        Ok(())
+    }
+
+    /// z-lab's `_attention_mask`, written out: query `i` of `q_len` at
+    /// `key_len − q_len + i`, key `j`.
+    fn reference_sees(
+        i: usize,
+        j: usize,
+        q_len: usize,
+        key_len: usize,
+        causal: bool,
+        w: Option<usize>,
+    ) -> bool {
+        let qp = (key_len - q_len + i) as i64;
+        let kp = j as i64;
+        let mut seen = true;
+        if causal {
+            seen &= kp <= qp;
+        }
+        if let Some(w) = w.map(|w| w as i64) {
+            seen &= qp - kp < w;
+            if !causal {
+                seen &= kp - qp < w;
+            }
+        }
+        seen
+    }
+
+    /// The block's mask is the reference's at every shape it is asked:
+    /// one way and both, a window that binds and one that does not.
+    #[test]
+    fn a_blocks_mask_is_the_references() -> candle_core::Result<()> {
+        let dev = Device::Cpu;
+        for &(rows, start) in &[(1usize, 0usize), (4, 0), (8, 3), (16, 40), (16, 5)] {
+            for &one_way in &[false, true] {
+                for &window in &[None, Some(8usize), Some(4096)] {
+                    let keys = start + rows;
+                    let mask = block_mask(rows, start, one_way, window, &dev)?;
+                    let got: Vec<Vec<f32>> = match &mask {
+                        Some(m) => m.to_vec2()?,
+                        None => vec![vec![0.0; keys]; rows],
+                    };
+                    for (i, row) in got.iter().enumerate() {
+                        for (j, &v) in row.iter().enumerate() {
+                            let want = reference_sees(i, j, rows, keys, one_way, window);
+                            assert_eq!(
+                                v == 0.0,
+                                want,
+                                "rows {rows} start {start} one_way {one_way} window {window:?} at ({i}, {j})"
+                            );
+                        }
+                    }
+                    if !one_way && window.is_none_or(|w| keys <= w) {
+                        assert!(mask.is_none(), "a mask that hides nothing is not built");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A drafter file runs only as written: a tensor the loader never read is
+    /// refused by name — gpt-oss's drafter's attention biases were skipped in
+    /// silence before 2026-12-02 — the first by name and the rest counted; a
+    /// file read whole is not refused.
+    #[test]
+    fn a_drafter_tensor_the_loader_never_read_is_refused_by_name() {
+        let names: Vec<String> = [
+            "fc.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_q.bias",
+            "blk.0.attn_k.bias",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut read: std::collections::HashSet<String> = names[..2].iter().cloned().collect();
+        assert_eq!(
+            unread_tensors(names.iter(), &read).as_deref(),
+            Some("tensor blk.0.attn_k.bias and 1 more are not built")
+        );
+        read.insert("blk.0.attn_k.bias".into());
+        assert_eq!(
+            unread_tensors(names.iter(), &read).as_deref(),
+            Some("tensor blk.0.attn_q.bias is not built")
+        );
+        read.insert("blk.0.attn_q.bias".into());
+        assert_eq!(unread_tensors(names.iter(), &read), None);
+    }
+
+    /// gpt-oss's drafter names its target's YaRN (EntityDeletr's
+    /// `gpt-oss-20b-DFlash.gguf`, header read 2026-12-02: a factor of 32 over
+    /// 4,096, ramps 32 and 1): read as a model's scaling is read, and run. A
+    /// type or a ramp this build would turn otherwise is refused by name; a
+    /// file naming none — every other drafter here — turns plainly.
+    #[test]
+    fn a_drafters_rope_scaling_is_run_as_its_file_says_or_refused() {
+        use crate::inference::split::gguf_meta::sliding_window_tests::header;
+        use crate::inference::split::rope::{LayerRope, RopeScaling, Yarn};
+        use gguf_file::Value;
+        let gpt_oss = |beta_fast: f32| {
+            vec![
+                ("dflash.rope.scaling.type", Value::String("yarn".into())),
+                ("dflash.rope.scaling.factor", Value::F32(32.0)),
+                (
+                    "dflash.rope.scaling.original_context_length",
+                    Value::U32(4_096),
+                ),
+                ("dflash.rope.scaling.yarn_beta_fast", Value::F32(beta_fast)),
+                ("dflash.rope.scaling.yarn_beta_slow", Value::F32(1.0)),
+            ]
+        };
+        let file = header("dflash", gpt_oss(32.0));
+        assert_eq!(rope_scaling_refusal(&file), None);
+        assert_eq!(
+            LayerRope::read(&file, 150_000.0).scaling,
+            RopeScaling::Yarn(Yarn {
+                freq_scale: 1.0 / 32.0,
+                original_context: 4_096.0,
+                attn_factor: 1.0,
+            })
+        );
+        let steeper = rope_scaling_refusal(&header("dflash", gpt_oss(16.0)));
+        assert!(
+            steeper
+                .as_deref()
+                .is_some_and(|why| why.contains("yarn_beta_fast")),
+            "{steeper:?}"
+        );
+        let longrope = header(
+            "dflash",
+            vec![("dflash.rope.scaling.type", Value::String("longrope".into()))],
+        );
+        assert!(rope_scaling_refusal(&longrope).is_some());
+        let plain = header("dflash", vec![]);
+        assert_eq!(rope_scaling_refusal(&plain), None);
+        assert_eq!(LayerRope::read(&plain, 10_000.0).scaling, RopeScaling::NONE);
+    }
+
+    /// A layer's attention biases are read where the file has them, as f32
+    /// and each as wide as its projection's output — one of another width is
+    /// refused by name — and each is added to every row of its projection.
+    #[test]
+    fn a_drafters_attention_biases_are_read_at_their_widths_and_added_to_every_row(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let dev = Device::Cpu;
+        let file: std::collections::HashMap<String, usize> = [
+            ("blk.0.attn_q.bias", 4usize),
+            ("blk.0.attn_k.bias", 2),
+            ("blk.0.attn_output.bias", 3),
+        ]
+        .into_iter()
+        .map(|(name, width)| (name.to_string(), width))
+        .collect();
+        let mut tensor = |name: String| -> Result<QTensor, SwarmError> {
+            let counting = Tensor::arange(0f32, file[&name] as f32, &Device::Cpu)
+                .map_err(SwarmError::internal)?;
+            QTensor::quantize(&counting, GgmlDType::F32).map_err(SwarmError::internal)
+        };
+        let has = |name: &str| file.contains_key(name);
+        let biases = attention_biases(has, &mut tensor, 0, [4, 2, 2, 3], &dev)?;
+        assert!(biases.v.is_none(), "a bias the file lacks is none");
+        assert_eq!(biases.k.as_ref().map(|k| k.dims().to_vec()), Some(vec![2]));
+        assert_eq!(biases.o.as_ref().map(|o| o.dims().to_vec()), Some(vec![3]));
+        let rows = plus_bias(
+            Tensor::ones((1, 2, 4), DType::F32, &dev)?,
+            biases.q.as_ref(),
+        )?;
+        assert_eq!(
+            rows.to_vec3::<f32>()?,
+            vec![vec![vec![1.0, 2.0, 3.0, 4.0], vec![1.0, 2.0, 3.0, 4.0]]]
+        );
+        let narrow = attention_biases(has, &mut tensor, 0, [4, 2, 2, 5], &dev);
+        assert!(
+            narrow
+                .as_ref()
+                .is_err_and(|why| why.contains("attn_output.bias")),
+            "{:?}",
+            narrow.err()
+        );
+        Ok(())
+    }
+}

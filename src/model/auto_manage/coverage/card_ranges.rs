@@ -1,0 +1,2134 @@
+//! Card ranges (#506): each machine with a graphics card holds ONE contiguous
+//! run of a model's layers, sized to what its card can run, and the runs are
+//! staggered so every layer sits on as many cards as the model's replica
+//! target asks.
+//!
+//! The user, 2026-11-27: "improve the pruning and auto manage system to evenly
+//! distribute chunks including redundancy". Until this, every rule choosing
+//! parts — the score's rarest-first, the download ring, the replica count, the
+//! per-part rank prune gave copies back by — weighed ONE PART at a time. A
+//! card can serve only a contiguous run of layers, so parts spread one at a
+//! time give a model copies to download from and nothing a card can run: the
+//! 27B's far chain was `225e6fe7:0-21 aa3d1e66:21-64` on 11-23, complete, and
+//! on 11-27 the Australian 3060 held its parts 0, 7, 12, 15 and 30, the Belgian
+//! 4050 0-5, 13, 17 and 18 — two cards with nothing to run. Only a chain
+//! (`near_chain`) gave a machine a contiguous segment, and only where no
+//! machine runs the model whole.
+//!
+//! **The plan**, computed alike by every machine from what each advertises and
+//! holds, for a model somebody asked for and no chain is planned for:
+//!
+//! - each machine whose models run on its card is weighed with the layers its
+//!   card holds of this model (the model's card curve, as a chain weighs it),
+//!   within its ceiling and the disk it may fetch into;
+//! - a machine that already holds a run of at least half its card's worth is
+//!   SETTLED: it is planned first, where most of what it holds lies, so a
+//!   machine joining moves nobody (the shortest held runs first — a whole
+//!   copy, which could stand anywhere, takes what they leave);
+//! - every other machine, in rendezvous order, takes the window of its card's
+//!   width whose layers are on fewest cards: most layers on no card, then on
+//!   one, … up to the target — the weakest layer lifted first;
+//! - a machine whose best window lifts no layer below the target is not
+//!   planned: the model has its copies on cards without it.
+//! - a machine whose card holds none of the model runs it on its PROCESSOR
+//!   (#532, `features::PROCESSOR_RUNS`): weighed with its memory ceiling's
+//!   width and planned after every card over the layers they leave short
+//!   — a settled one's held run marked first, which a card weighs only to
+//!   break a tie, then grown only over layers still short — its window
+//!   trimmed to the parts it lifts or holds, so parts it held
+//!   scattered around another holder's become one segment a route can use,
+//!   and a computer whose memory holds a whole 70B never fetches one to lift
+//!   eight layers. One planned no run is not weighed. A/B
+//!   `SWARMLLM_PROCESSOR_RUNS=0`.
+//!
+//! The download pass fetches this node's run past the replica target and the
+//! ring, and NOTHING else of the model on a weighed card (a hole excepted).
+//! Prune keeps the run below urgent pressure and gives back a part outside it
+//! once the target's worth of other machines hold it inside theirs — never a
+//! model held whole here (`completes_model_here_counting`). A planned machine
+//! that fetches nothing for `CARRIER_PATIENCE` is passed over, as a chain's
+//! is. A/B `SWARMLLM_CARD_RANGES=0`.
+//!
+//! Prior art: Petals' `block_selection.py` — `_choose_best_start` gives each
+//! server the window of `num_blocks` consecutive blocks whose sorted
+//! throughputs are lexicographically smallest (the weakest block lifted first,
+//! spans summed in sorted peer order so every server computes the same
+//! floats); `should_choose_other_blocks` keeps a server where it is unless a
+//! move lifts the swarm's minimum by 1/0.75, and never leaves a block with
+//! nobody. Parallax (arXiv 2509.26182) water-fills layers by capacity into
+//! consecutive ranges and slots a joining GPU at the bottleneck layer. Taken:
+//! the weakest window first, counted in layers below the target, and
+//! incumbency. Not taken: moving a placed server to rebalance (the residual,
+//! #506) — a run once held stays, so a join moves nobody (the mod-N cascade
+//! of a plan in hash order: Dynamo's and CRUSH's lesson), and Petals'
+//! issue #389 shows servers re-choosing at once overshoot. BitTorrent's
+//! rarest-first is what scattered the parts; streaming clients (libtorrent's
+//! sequential mode) keep it only to choose which end of a run to extend.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+
+use crate::types::{ModelId, ModelManifest, NodeId, ShardId, MMPROJ_SHARD_INDEX};
+
+use super::super::AutoShardManager;
+use super::near_chain::{parts_in_order, parts_touching, Part};
+use super::{rendezvous, RoomTaken, CARRIER_PATIENCE, PASSED_OVER_FOR};
+
+/// How long a model's plan answers before it is computed again — a chain's
+/// minute (`near_chain::CHAIN_ANSWERS_FOR`).
+const PLAN_ANSWERS_FOR: Duration = Duration::from_secs(60);
+
+/// How long a planned run may go with no progress of its own while its card
+/// makes progress on its OTHER planned runs (2026-11-30). Planned by use
+/// (#506), a card is given runs of a dozen models at once and fetches
+/// `max_concurrent_downloads` parts at a time — the live node took one 14B
+/// part every 1-4 minutes — so every run queued behind the first lapsed at
+/// [`CARRIER_PATIENCE`] and was planned around a card that was working. Bounded,
+/// so a card whose disk refuses one model's run while it fetches another's
+/// does not hold those layers "covered" for ever. Prior art: Ceph marks an
+/// OSD out only after the OSD as a whole has been unresponsive for
+/// `mon_osd_down_out_interval` (600 s) — liveness is the machine's, not each
+/// placement group's.
+const RUN_QUEUED_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// A planned run's lease, given what it was (`lease`: when it lapses unless
+/// renewed, the layers held then), the run's layers held now, whether a part
+/// of it is being fetched, and when the card last made progress on any of its
+/// runs (`busy_at`): whether it has lapsed, and the lease to keep if renewed.
+/// Progress inside the run renews it; without it the run waits past its
+/// deadline while the card has been busy within [`CARRIER_PATIENCE`], until
+/// [`RUN_QUEUED_FOR`] after its own last progress.
+fn run_lease(
+    lease: Option<(Instant, u32)>,
+    held_now: u32,
+    fetching: bool,
+    busy_at: Option<Instant>,
+    now: Instant,
+) -> (bool, Option<(Instant, u32)>) {
+    let renewed = Some((now + CARRIER_PATIENCE, held_now));
+    match lease {
+        None => (false, renewed),
+        Some((_, held)) if held_now > held || fetching => (false, renewed),
+        Some((lapses_at, _)) => {
+            let busy = busy_at.is_some_and(|t| now.saturating_duration_since(t) < CARRIER_PATIENCE);
+            let queued_until = lapses_at + RUN_QUEUED_FOR.saturating_sub(CARRIER_PATIENCE);
+            (now >= lapses_at && !(busy && now < queued_until), None)
+        }
+    }
+}
+
+/// What the card ranges remember between passes. Each entry is a DEADLINE.
+#[derive(Default)]
+pub(in crate::model::auto_manage) struct CardRangeBook {
+    /// Each model's plan, and until when it answers.
+    plans: DashMap<ModelId, (Instant, Option<Arc<CardRanges>>)>,
+    /// A planned machine's lease: when it lapses unless renewed, and the
+    /// layers it held at the last renewal.
+    leases: DashMap<(ModelId, NodeId), (Instant, u32)>,
+    /// Until when a machine whose lease lapsed is left out of a model's plan.
+    passed_over_until: DashMap<(ModelId, NodeId), Instant>,
+    /// When each machine last made progress on any run planned it ([`run_lease`]).
+    busy: DashMap<NodeId, Instant>,
+}
+
+/// A model's card ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::model::auto_manage) struct CardRanges {
+    /// Each planned machine's run, `[start, end)`, in planning order.
+    runs: Vec<(NodeId, (u32, u32))>,
+    /// Every machine with a card the plan weighed, planned or not.
+    weighed: HashSet<NodeId>,
+    /// Those of them that place their parts by the ranges
+    /// (`features::CARD_RANGES`): only their runs are counted as keeping a
+    /// part, since only they keep theirs by the plan.
+    follow: HashSet<NodeId>,
+    /// The copies on cards it aims each layer at — the replica target.
+    copies: u32,
+    /// The fewest cards any layer is planned on.
+    least: u32,
+    /// The planned machines whose run is on their processor (#532).
+    processors: HashSet<NodeId>,
+}
+
+impl CardRanges {
+    fn run_of(&self, node: &NodeId) -> Option<(u32, u32)> {
+        self.runs
+            .iter()
+            .find(|(n, _)| n == node)
+            .map(|(_, run)| *run)
+    }
+
+    /// `node:start-end` for each run, in planning order — for the log.
+    fn describe(&self) -> String {
+        self.runs
+            .iter()
+            .map(|(node, (start, end))| {
+                let on = if self.processors.contains(node) {
+                    "(processor)"
+                } else {
+                    ""
+                };
+                format!("{node}:{start}-{end}{on}")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// What a copy of a part is to the card ranges ([`AutoShardManager::card_range_copy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::model::auto_manage) enum CardRangeCopy {
+    /// No plan for its model, or this node is not a card it weighed.
+    NotPlanned,
+    /// In this node's run.
+    InThisRun,
+    /// Outside this node's run, and the target's worth of other machines
+    /// hold it inside theirs.
+    Surplus,
+    /// Outside this node's run, with too few holding it inside theirs.
+    OutsideTheRun,
+}
+
+/// A machine with a card, as the plan weighs it.
+#[derive(Debug, Clone)]
+struct Card {
+    node: NodeId,
+    /// Layers of the model its card holds, within its ceiling.
+    layers: u32,
+    /// By part position (`parts_in_order`): held, or being fetched.
+    has: Vec<bool>,
+    /// By part position: held, fetches not counted — what its lease renews on.
+    held: Vec<bool>,
+    /// By part position: being fetched now.
+    fetching: Vec<bool>,
+    /// What it may be handed to fetch (`room_to_fetch_bytes`).
+    disk_bytes: u64,
+    /// Its rendezvous weight for the model.
+    rank: [u8; 32],
+    /// The run the last plan gave it, where this node planned one: kept while
+    /// it fetches into it (Petals' incumbency — a card part-way through its
+    /// run is never re-windowed because another card settled meanwhile).
+    before: Option<(u32, u32)>,
+    /// Places its parts by the ranges (`features::CARD_RANGES`; for a model
+    /// nobody asks for now, `features::CARD_RANGES_BY_USE`). A machine that
+    /// does not is weighed only for a run it already holds whole — its copies
+    /// are real, but it is never planned one to fetch.
+    follows: bool,
+    /// Its models run on its PROCESSOR (#532): `layers` is its memory
+    /// ceiling's width, and it is planned after every card, over the layers
+    /// the cards leave short — a card never moves for one.
+    processor: bool,
+}
+
+/// The layers of `[x, e)` the parts marked in `has` cover.
+fn layers_held(parts: &[Part], has: &[bool], x: u32, e: u32) -> u32 {
+    parts
+        .iter()
+        .zip(has)
+        .filter(|(_, &h)| h)
+        .map(|(p, _)| p.end.min(e).saturating_sub(p.start.max(x)))
+        .sum()
+}
+
+/// The longest run of layers the parts marked in `has` cover without a gap.
+fn longest_held_run(parts: &[Part], has: &[bool], layers: u32) -> u32 {
+    let (mut best, mut run) = (0, 0);
+    for (p, &h) in parts.iter().zip(has) {
+        let width = p.end.min(layers).saturating_sub(p.start);
+        run = if h { run + width } else { 0 };
+        best = best.max(run);
+    }
+    best
+}
+
+/// Every window of whole parts at most `width` layers wide that `takes`
+/// accepts, one a part start: the widest from each. A part wider than `width`
+/// starts none.
+///
+/// `takes` is the card's disk: a card that cannot fetch a run of its card's
+/// width is weighed for the widest it can, from each start — the run it
+/// already holds where it can fetch nothing. Weighed only at full width, such
+/// a card was left the one window narrow by the model's END: on 2026-11-28 a
+/// card holding layers 0-21 of a 27B on a disk under its reserve was planned
+/// layer 63 alone, and its real run counted as off-run copies. Petals'
+/// `_choose_best_start` scans only `num_blocks`-wide windows, but its servers
+/// have no disk limit to narrow them.
+fn windows(
+    parts: &[Part],
+    layers: u32,
+    width: u32,
+    takes: impl Fn(u32, u32) -> bool,
+) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for (a, first) in parts.iter().enumerate() {
+        let x = first.start;
+        if x >= layers {
+            break;
+        }
+        let mut e = None;
+        for p in &parts[a..] {
+            let end = p.end.min(layers);
+            if end - x > width {
+                break;
+            }
+            if takes(x, end) {
+                e = Some(end);
+            }
+            if end >= layers {
+                break;
+            }
+        }
+        if let Some(e) = e {
+            out.push((x, e));
+        }
+    }
+    out
+}
+
+/// The bytes of the parts `[x, e)` reads that `has` lacks — a part past the
+/// last layer too where the window ends the model (`part_serves_layers`).
+fn lacking_bytes(parts: &[Part], has: &[bool], x: u32, e: u32, layers: u32) -> u64 {
+    parts
+        .iter()
+        .zip(has)
+        .filter(|(p, &h)| {
+            !h && crate::inference::split::part_serves_layers((p.start, p.end), x, e, layers)
+        })
+        .map(|(p, _)| p.size)
+        .sum()
+}
+
+/// How many of `[x, e)`'s layers stand on no card, on one, … up to
+/// `copies - 1`: compared lexicographically, the window lifting the weakest
+/// layers is the greatest (Petals' sorted-throughput rule, in layer counts).
+fn shortfall(coverage: &[u32], x: u32, e: u32, copies: u32) -> Vec<u32> {
+    let mut counts = vec![0; copies as usize];
+    for &c in &coverage[x as usize..e as usize] {
+        if c < copies {
+            counts[c as usize] += 1;
+        }
+    }
+    counts
+}
+
+/// A processor's window `(x, e)` trimmed to what it lifts (#532): an end part
+/// it does not hold whose layers are all on `copies` machines already is
+/// dropped. A processor run is the fallback over the layers the cards leave
+/// short, never a whole model fetched because a computer's memory would hold
+/// one: a 64 GB computer's ceiling is all of a 70B.
+fn trimmed_to_what_it_lifts(
+    parts: &[Part],
+    has: &[bool],
+    on_any: &[u32],
+    copies: u32,
+    (x, e): (u32, u32),
+    layers: u32,
+) -> (u32, u32) {
+    let inside: Vec<(&Part, bool)> = parts
+        .iter()
+        .zip(has.iter().copied())
+        .filter(|(p, _)| p.start >= x && p.start < layers && p.end.min(layers) <= e)
+        .collect();
+    let drops = |(p, h): &(&Part, bool)| {
+        !h && (p.start..p.end.min(layers)).all(|l| on_any[l as usize] >= copies)
+    };
+    let first = inside.iter().position(|w| !drops(w));
+    let last = inside.iter().rposition(|w| !drops(w));
+    match (first, last) {
+        (Some(a), Some(b)) => (inside[a].0.start, inside[b].0.end.min(layers)),
+        _ => (x, e),
+    }
+}
+
+/// The longest run of whole parts `has` marks, at most `width` layers: its
+/// first `width` where it is longer.
+fn longest_held_window(
+    parts: &[Part],
+    has: &[bool],
+    layers: u32,
+    width: u32,
+) -> Option<(u32, u32)> {
+    let mut best: Option<(u32, u32)> = None;
+    let mut from: Option<u32> = None;
+    for (p, &h) in parts.iter().zip(has) {
+        if p.start >= layers {
+            break;
+        }
+        if !h {
+            from = None;
+            continue;
+        }
+        let x = *from.get_or_insert(p.start);
+        let e = p.end.min(layers);
+        if e - x <= width && best.is_none_or(|(bx, be)| e - x > be - bx) {
+            best = Some((x, e));
+        }
+    }
+    best
+}
+
+/// The plan over `cards`: each card's run, by position, or `None` where it is
+/// not planned. See the module's doc for the order and the rule.
+fn plan_card_ranges(
+    layers: u32,
+    parts: &[Part],
+    cards: &[Card],
+    copies: u32,
+) -> Vec<Option<(u32, u32)>> {
+    let copies = copies.max(1);
+    // Layers on cards, and on any machine: a card weighs its windows by the
+    // first and a processor by the second (#532), so a processor run never
+    // takes a card's place.
+    let mut on_cards = vec![0u32; layers as usize];
+    let mut on_any = vec![0u32; layers as usize];
+    let mut runs = vec![None; cards.len()];
+    let run_of = |c: &Card| longest_held_run(parts, &c.has, layers);
+    let settled = |c: &Card| 2 * run_of(c) >= c.layers.min(layers);
+    // A machine that does not place by the ranges is weighed only for the
+    // run it holds, so its windows are no wider than that run.
+    let windows_of = |c: &Card| {
+        let width = if c.follows {
+            c.layers.min(layers)
+        } else {
+            c.layers.min(layers).min(run_of(c))
+        };
+        // A part still downloading counts as held (`has`), but its bytes are
+        // not yet off the room the card advertises: charged here, or a run
+        // widened by the disk would widen while its parts download and
+        // narrow again as they land (pre-release review, 2026-11-28).
+        let in_flight: u64 = parts
+            .iter()
+            .zip(c.fetching.iter().zip(&c.held))
+            .filter(|(_, (&f, &h))| f && !h)
+            .map(|(p, _)| p.size)
+            .sum();
+        windows(parts, layers, width, |x, e| {
+            lacking_bytes(parts, &c.has, x, e, layers).saturating_add(in_flight) <= c.disk_bytes
+        })
+    };
+    // The run the last plan gave a card it is fetching into, where that
+    // window is still one it may take: kept (`Card::before`).
+    // A processor's run is trimmed to what it lifts, so it is kept while some
+    // window it may take still contains it (#532).
+    let committed = |c: &Card| {
+        c.before.filter(|&(x, e)| {
+            layers_held(parts, &c.has, x, e) > 0
+                && windows_of(c)
+                    .iter()
+                    .any(|&(wx, we)| (wx, we) == (x, e) || (c.processor && wx <= x && e <= we))
+        })
+    };
+    // Settled first, the shortest held runs first; then the cards part-way
+    // through the run they were planned; then the rest. Each in rendezvous
+    // order, highest first.
+    let tier = |c: &Card| {
+        if settled(c) {
+            0
+        } else if committed(c).is_some() {
+            1
+        } else {
+            2
+        }
+    };
+    // #532: every card before any processor — cards first, the processor
+    // only as the fallback over the layers the cards leave short. A settled
+    // processor's held run is MARKED first (`on_any` only), so a card joining
+    // weighs it to break a tie and lands beside it rather than on it; planned
+    // after the cards, it may then grow only into layers still short.
+    let mut order: Vec<usize> = (0..cards.len()).filter(|&i| cards[i].layers > 0).collect();
+    order.sort_by(|&a, &b| {
+        let (ca, cb) = (&cards[a], &cards[b]);
+        ca.processor
+            .cmp(&cb.processor)
+            .then_with(|| tier(ca).cmp(&tier(cb)))
+            .then_with(|| {
+                if settled(ca) {
+                    run_of(ca).cmp(&run_of(cb))
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| cb.rank.cmp(&ca.rank))
+    });
+    let mut marked: Vec<Option<(u32, u32)>> = vec![None; cards.len()];
+    for &i in &order {
+        let c = &cards[i];
+        if c.processor && settled(c) {
+            marked[i] = longest_held_window(parts, &c.has, layers, c.layers.min(layers));
+            if let Some((x, e)) = marked[i] {
+                for l in &mut on_any[x as usize..e as usize] {
+                    *l += 1;
+                }
+            }
+        }
+    }
+    for i in order {
+        let card = &cards[i];
+        let is_settled = settled(card);
+        let kept = (!is_settled).then(|| committed(card)).flatten();
+        // A machine that does not place by the ranges is weighed only where
+        // it already holds a run whole.
+        if !card.follows && !is_settled {
+            continue;
+        }
+        // A settled processor chooses among the windows holding its marked
+        // run, weighed without it.
+        if let Some((x, e)) = marked[i] {
+            for l in &mut on_any[x as usize..e as usize] {
+                *l -= 1;
+            }
+        }
+        let candidates = match (kept, marked[i]) {
+            (Some(k), _) => vec![k],
+            (None, Some((mx, me))) => windows_of(card)
+                .into_iter()
+                .chain(std::iter::once((mx, me)))
+                .filter(|&(x, e)| x <= mx && me <= e)
+                .collect(),
+            (None, None) => windows_of(card),
+        };
+        let best = candidates
+            .into_iter()
+            .filter(|&(x, e)| card.follows || lacking_bytes(parts, &card.has, x, e, layers) == 0)
+            .map(|w| {
+                // The replica target is the CARDS': a processor lifts only
+                // the layers no machine holds, toward one copy (pre-release
+                // review, 2026-12-01). Toward the default two, a processor
+                // with memory for the model was planned all of it wherever a
+                // card covered part of it — a 64 GB computer all of a 70B.
+                let target = if card.processor { 1 } else { copies };
+                let (x, e) = if card.processor && kept.is_none() {
+                    trimmed_to_what_it_lifts(parts, &card.has, &on_any, target, w, layers)
+                } else {
+                    w
+                };
+                let own = if card.processor { &on_any } else { &on_cards };
+                let short = shortfall(own, x, e, target);
+                let around = shortfall(&on_any, x, e, copies);
+                let held = layers_held(parts, &card.has, x, e);
+                let again = card.before == Some((x, e));
+                let lacking = lacking_bytes(parts, &card.has, x, e, layers);
+                ((x, e), short, around, held, again, lacking)
+            })
+            .max_by(|(wa, sa, aa, ha, ra, la), (wb, sb, ab, hb, rb, lb)| {
+                // A processor (#532) takes the window lifting the weakest
+                // layers, of those the one fetching least, then holding most.
+                // A settled card stays where it holds most, and among equals
+                // where it was planned before; any other takes the weakest.
+                // Then, for a card, the window processor runs leave weakest.
+                let first = if card.processor {
+                    sa.cmp(sb).then_with(|| lb.cmp(la)).then_with(|| ha.cmp(hb))
+                } else if is_settled {
+                    ha.cmp(hb).then_with(|| ra.cmp(rb)).then_with(|| sa.cmp(sb))
+                } else {
+                    sa.cmp(sb).then_with(|| ha.cmp(hb))
+                };
+                first
+                    .then_with(|| aa.cmp(ab))
+                    .then_with(|| (wa.1 - wa.0).cmp(&(wb.1 - wb.0)))
+                    .then_with(|| wb.0.cmp(&wa.0))
+            });
+        let Some(((x, e), short, _, _, _, _)) = best else {
+            continue;
+        };
+        // A window lifting no layer below the target is not planned — unless
+        // it is the run this card is part-way through or holds: those copies
+        // are real, and leaving them unplanned would give them back.
+        if short.iter().all(|&n| n == 0) && kept.is_none() && !is_settled {
+            continue;
+        }
+        for l in x as usize..e as usize {
+            on_any[l] += 1;
+            if !card.processor {
+                on_cards[l] += 1;
+            }
+        }
+        runs[i] = Some((x, e));
+    }
+    runs
+}
+
+/// Card ranges switched off for an A/B (`SWARMLLM_CARD_RANGES=0`).
+fn card_ranges_switched_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("SWARMLLM_CARD_RANGES")
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+    })
+}
+
+/// Does this node place its parts by the card ranges? What it advertises
+/// (`features::CARD_RANGES`, `health::monitor::advertised_features`).
+pub(crate) fn card_ranges_on() -> bool {
+    !card_ranges_switched_off()
+}
+
+/// Card ranges planned only for a model asked for now, as before 2026-11-30 —
+/// for an A/B (`SWARMLLM_CARD_RANGES_FOR=asked`).
+fn card_ranges_only_when_asked() -> bool {
+    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| {
+        std::env::var("SWARMLLM_CARD_RANGES_FOR")
+            .map(|v| v.eq_ignore_ascii_case("asked"))
+            .unwrap_or(false)
+    })
+}
+
+/// Does this node plan and keep card ranges for a model nobody asks for now
+/// ([`AutoShardManager::wanted_on_cards`])? What it advertises
+/// (`features::CARD_RANGES_BY_USE`).
+pub(crate) fn card_ranges_by_use_on() -> bool {
+    card_ranges_on() && !card_ranges_only_when_asked()
+}
+
+/// Does this node, where its models run on its processor, place its parts by
+/// the card ranges too (#532)? What it advertises (`features::PROCESSOR_RUNS`).
+/// A/B `SWARMLLM_PROCESSOR_RUNS=0`.
+pub(crate) fn processor_runs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    card_ranges_on()
+        && *ON.get_or_init(|| {
+            !std::env::var("SWARMLLM_PROCESSOR_RUNS")
+                .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+                .unwrap_or(false)
+        })
+}
+
+/// The most headers [`AutoShardManager::learn_headers_the_cards_need`] learns
+/// in one pass: each is a few MB, but a pass waits for them.
+const HEADERS_A_PASS: usize = 4;
+
+impl AutoShardManager {
+    /// Should the swarm's cards split `manifest` between them? Asked for now
+    /// ([`Self::asked_for`]), or one the swarm keeps on its cards whoever asks
+    /// (`unused::kept_on_the_cards`: served for another computer within the
+    /// quiet window, or worth trying for what people run outside the swarm
+    /// where the swarm has not tried it and found nobody ran it). Until
+    /// 2026-11-30 only the first: a popular model nobody happened to be asking
+    /// for was planned no run, so a card's parts of it were placed one at a
+    /// time by the replica count and given back by it, never card-shaped (the
+    /// 27B on the Belgian card, 2026-11-30).
+    ///
+    /// **Never a model prune is giving back here for want of use.** Prune
+    /// judges a copy held here by this computer's own record first
+    /// (`unused::judge`): quiet for the window, it cools or goes whatever the
+    /// other computers say, and prune asks that before a card run's keep.
+    /// `kept_on_the_cards` hears only the other computers — so where they had
+    /// not held it through the window ("not tried"), a run was planned here
+    /// that the download pass would not fetch and prune would give back
+    /// (review 2026-11-30). So where this computer has a record of the model,
+    /// prune's own verdict ([`Self::unused_verdict`]) is asked too; only
+    /// there, since its storage reading walks the data directory.
+    ///
+    /// Prior art: Petals' `block_selection` rebalances blocks toward the
+    /// weakest, but its operator picks the model; here the swarm's own use
+    /// picks it. Cohen & Shenker (SIGCOMM 2002) show copies in proportion to
+    /// the square root of the request rate search best — not taken: the
+    /// replica target stays `shed_target_replicas`.
+    pub(in crate::model::auto_manage) fn wanted_on_cards(&self, manifest: &ModelManifest) -> bool {
+        use super::super::unused::Verdict;
+        if self.asked_for(&manifest.id) {
+            return true;
+        }
+        if !card_ranges_by_use_on() {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp();
+        super::super::unused::kept_on_the_cards(
+            || {
+                self.worth_trying(&manifest.id, || {
+                    Some(super::super::vram::card_weight_bytes(manifest))
+                })
+            },
+            || self.swarm_use(&manifest.id, now, super::super::unused::QUIET_WINDOW_SECS),
+        ) && !(self
+            .shared_state
+            .models
+            .model_use
+            .contains_key(&manifest.id)
+            && matches!(
+                self.unused_verdict(&manifest.id, self.disk_pressure()),
+                Verdict::Unused | Verdict::Cooled
+            ))
+    }
+
+    /// Learn the header of each model the cards should split
+    /// ([`Self::wanted_on_cards`]) that this node lacks, at most
+    /// [`HEADERS_A_PASS`] a pass: a plan is priced from the header
+    /// (`segment_cost_curve`), so a card that never held a part of a model was
+    /// never planned a run of it. On a node with a card, or one planned
+    /// processor runs (#532: before the pre-release review, 2026-12-01, a
+    /// processor computer was planned a run only of a model it already held a
+    /// part of); not offline, not on a metered connection; a model whose header
+    /// could not be fetched waits out `ensure_model_geometry`'s cooldown.
+    pub(in crate::model::auto_manage) async fn learn_headers_the_cards_need(&self) {
+        let state = &self.shared_state;
+        let local = state.identity.node_id().clone();
+        if card_ranges_switched_off()
+            || state
+                .credits
+                .offline_mode
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || !(processor_runs_on()
+                || self
+                    .advertised(&local, |c| c.gpu.is_some())
+                    .unwrap_or(false))
+        {
+            return;
+        }
+        let now = Instant::now();
+        let wanted: Vec<ModelId> = state
+            .model_registry
+            .models()
+            .into_iter()
+            .filter(|m| {
+                m.num_layers > 0
+                    && state.models.hf_sources.contains_key(&m.id)
+                    && state
+                        .models
+                        .header_fetch_retry_after
+                        .get(&m.id)
+                        .is_none_or(|until| now >= *until)
+                    && state.gguf_meta_for(&m.id).is_none()
+                    && self.wanted_on_cards(m)
+            })
+            .map(|m| m.id)
+            .take(HEADERS_A_PASS)
+            .collect();
+        if wanted.is_empty() || state.metered_hold().await {
+            return;
+        }
+        for model in wanted {
+            state.ensure_model_geometry(&model).await;
+        }
+    }
+
+    /// `manifest`'s card ranges, as last computed within [`PLAN_ANSWERS_FOR`].
+    fn card_ranges(&self, manifest: &ModelManifest) -> Option<Arc<CardRanges>> {
+        let book = &self.card_range_book;
+        let now = Instant::now();
+        if let Some(plan) = book
+            .plans
+            .get(&manifest.id)
+            .filter(|p| now < p.0)
+            .map(|p| p.1.clone())
+        {
+            return plan;
+        }
+        let plan = self.compute_card_ranges(manifest).map(Arc::new);
+        let before = book.plans.get(&manifest.id).and_then(|p| p.1.clone());
+        if let Some(planned) = plan.as_ref().filter(|p| before.as_deref() != Some(&***p)) {
+            tracing::info!(
+                model = %manifest.id,
+                copies = planned.copies,
+                least = planned.least,
+                weighed = planned.weighed.len(),
+                plan = %planned.describe(),
+                "DIAG: card ranges planned — each card one run of the model, staggered so every \
+                 layer is on the target's cards (#506)"
+            );
+        }
+        book.plans
+            .insert(manifest.id.clone(), (now + PLAN_ANSWERS_FOR, plan.clone()));
+        plan
+    }
+
+    /// Forget every computed plan, as a minute passing would.
+    #[cfg(test)]
+    pub(in crate::model::auto_manage) fn forget_card_ranges(&self) {
+        self.card_range_book.plans.clear();
+    }
+
+    /// `manifest`'s card ranges, computed now. `None`: switched off, the cards
+    /// are not to split it ([`Self::wanted_on_cards`]), a chain is planned for
+    /// it (the chain places its segments), no header or card curve here, its
+    /// parts do not tile its layers, this node states no ceiling, or no card
+    /// is weighed. Processor computers placing by the ranges
+    /// (`features::PROCESSOR_RUNS`, #532) are planned beside the cards, for
+    /// what the cards leave short; a fleet with no card plans nothing here.
+    fn compute_card_ranges(&self, manifest: &ModelManifest) -> Option<CardRanges> {
+        let layers = manifest.num_layers;
+        if layers == 0
+            || card_ranges_switched_off()
+            || !self.wanted_on_cards(manifest)
+            || self.chain_planned_for(manifest)
+        {
+            return None;
+        }
+        let curve = self.carry_curve(&manifest.id)?;
+        let parts = parts_in_order(manifest)?;
+        let state = &self.shared_state;
+        let card_curve = state
+            .model_process_pool
+            .segment_cost_curve(&manifest.id, true)?;
+        let layer_work = crate::inference::scheduler::layer_work_for(state, &manifest.id);
+        let local = state.identity.node_id().clone();
+        let sid = |index| ShardId {
+            model_id: manifest.id.clone(),
+            index,
+        };
+        let holders: Vec<Vec<NodeId>> = parts
+            .iter()
+            .map(|p| state.model_registry.shard_holders(&sid(p.index)))
+            .collect();
+        let fetching: Vec<Vec<NodeId>> = parts
+            .iter()
+            .map(|p| {
+                let mut nodes: Vec<NodeId> = state
+                    .models
+                    .peer_shard_downloads
+                    .get(&sid(p.index))
+                    .map(|v| v.iter().map(|(n, _)| n.clone()).collect())
+                    .unwrap_or_default();
+                if state.models.is_shard_in_progress(&manifest.id, p.index) {
+                    nodes.push(local.clone());
+                }
+                nodes
+            })
+            .collect();
+        // The runs this node's last plan gave, kept for a card part-way
+        // through its own (`Card::before`).
+        let before: Option<Arc<CardRanges>> = self
+            .card_range_book
+            .plans
+            .get(&manifest.id)
+            .and_then(|p| p.1.clone());
+        // A model nobody asks for now is kept in runs only by a computer that
+        // plans such models too: one placing by the ranges for an asked-for
+        // model alone keeps no run of it, and counting it as the keeper would
+        // let both give a copy back. And its run takes only free room: prune
+        // gives no placed copy or model held whole for it (#537).
+        let (follows_bit, taking) = if self.asked_for(&manifest.id) {
+            (
+                swarmllm_types::node::features::CARD_RANGES,
+                RoomTaken::FreeAndGivenBack,
+            )
+        } else {
+            (
+                swarmllm_types::node::features::CARD_RANGES_BY_USE,
+                RoomTaken::FreeOnly,
+            )
+        };
+        let mut cards = Vec::new();
+        for node in self.machines_in_scope() {
+            if self.passed_over_for_card_range(&manifest.id, &node) {
+                continue;
+            }
+            let Some(ceiling) = self.ceiling_layers(&node, manifest, curve) else {
+                if node == local {
+                    return None;
+                }
+                continue;
+            };
+            let Some(devices) =
+                self.advertised_devices(&node, layers, Some(card_curve), layer_work)
+            else {
+                continue;
+            };
+            let card_layers = devices.card.unwrap_or(0).min(ceiling);
+            // #532: a machine whose card holds none of this model runs it on
+            // its processor — weighed with its memory ceiling's width, where
+            // it places parts so (`features::PROCESSOR_RUNS`). An older one
+            // fetches part by part and is weighed by no plan, as before.
+            let processor = card_layers == 0;
+            if processor
+                && !(processor_runs_on()
+                    && (node == local
+                        || state.peer_advertises_feature(
+                            &node,
+                            swarmllm_types::node::features::PROCESSOR_RUNS | follows_bit,
+                        )))
+            {
+                continue;
+            }
+            let held: Vec<bool> = holders.iter().map(|h| h.contains(&node)).collect();
+            let fetching_here: Vec<bool> = fetching.iter().map(|f| f.contains(&node)).collect();
+            let has: Vec<bool> = held
+                .iter()
+                .zip(&fetching_here)
+                .map(|(&h, &f)| h || f)
+                .collect();
+            let follows = node == local || state.peer_advertises_feature(&node, follows_bit);
+            cards.push(Card {
+                held,
+                fetching: fetching_here,
+                disk_bytes: if follows {
+                    self.room_to_fetch_bytes(&node, taking)
+                } else {
+                    0
+                },
+                rank: rendezvous(&manifest.id, &node),
+                before: before.as_ref().and_then(|p| p.run_of(&node)),
+                follows,
+                node,
+                layers: if processor { ceiling } else { card_layers },
+                processor,
+                has,
+            });
+        }
+        // Processor computers complete a plan the CARDS lead — they take what
+        // the cards leave short, never a model no card in reach is weighed
+        // for: a fleet of processors alone is the near chain's and the
+        // carrier's to place (`near_chain`, #371), and planned here too, each
+        // such fleet fetched where those said nothing moves.
+        if cards.iter().all(|c| c.processor) {
+            return None;
+        }
+        let live = state.cfg();
+        let pool_size = crate::pool::scope::effective_pool_size(state);
+        let copies = self
+            .shed_target_replicas(&manifest.id, live.auto_manage.min_replicas, pool_size)
+            .max(1);
+        loop {
+            let runs = plan_card_ranges(layers, &parts, &cards, copies);
+            // A planned machine lacking parts of its run keeps its place only
+            // while it fetches (`CARRIER_PATIENCE`), as a chain's does.
+            let mut named = HashSet::new();
+            let stalled = runs.iter().enumerate().find_map(|(i, run)| {
+                let (x, e) = (*run)?;
+                let card = &cards[i];
+                if lacking_bytes(&parts, &card.has, x, e, layers) == 0 {
+                    return None;
+                }
+                named.insert(card.node.clone());
+                (!self.planned_card_keeps_its_place(&manifest.id, card, &parts, (x, e), layers))
+                    .then_some(i)
+            });
+            if let Some(i) = stalled {
+                cards.remove(i);
+                continue;
+            }
+            // The guard above asks of the cards WEIGHED; a card weighed but
+            // planned no run — no room on its disk, automatic downloads off,
+            // or the one card removed as stalled just now — leads nothing,
+            // and the processors are planned without it over every layer
+            // (pre-release review, 2026-12-01). Planned again without them,
+            // the plan is the one before #532.
+            if cards.iter().any(|c| c.processor)
+                && !runs
+                    .iter()
+                    .zip(&cards)
+                    .any(|(run, c)| !c.processor && run.is_some())
+            {
+                cards.retain(|c| !c.processor);
+                if cards.is_empty() {
+                    return None;
+                }
+                continue;
+            }
+            self.card_range_book
+                .leases
+                .retain(|(model, node), _| model != &manifest.id || named.contains(node));
+            // The fewest CARDS on any layer: a processor run is a fallback,
+            // never a card's copy.
+            let mut coverage = vec![0u32; layers as usize];
+            for (&(x, e), _) in runs
+                .iter()
+                .zip(&cards)
+                .filter(|(_, c)| !c.processor)
+                .filter_map(|(run, c)| run.as_ref().map(|r| (r, c)))
+            {
+                for c in &mut coverage[x as usize..e as usize] {
+                    *c += 1;
+                }
+            }
+            return Some(CardRanges {
+                runs: runs
+                    .iter()
+                    .zip(&cards)
+                    .filter_map(|(run, card)| run.map(|r| (card.node.clone(), r)))
+                    .collect(),
+                // A processor machine planned no run is not weighed: its
+                // parts stay today's rules' to place, as before #532.
+                weighed: runs
+                    .iter()
+                    .zip(&cards)
+                    .filter(|(run, c)| !c.processor || run.is_some())
+                    .map(|(_, c)| c.node.clone())
+                    .collect(),
+                follow: cards
+                    .iter()
+                    .filter(|c| c.follows)
+                    .map(|c| c.node.clone())
+                    .collect(),
+                copies,
+                least: coverage.iter().copied().min().unwrap_or(0),
+                processors: runs
+                    .iter()
+                    .zip(&cards)
+                    .filter(|(run, c)| c.processor && run.is_some())
+                    .map(|(_, c)| c.node.clone())
+                    .collect(),
+            });
+        }
+    }
+
+    /// Is `node` left out of `model`'s card ranges because its lease lapsed?
+    fn passed_over_for_card_range(&self, model: &ModelId, node: &NodeId) -> bool {
+        let key = (model.clone(), node.clone());
+        let book = &self.card_range_book;
+        let until = book.passed_over_until.get(&key).map(|u| *u);
+        match until {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                book.passed_over_until.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Does `card`, planned a run it lacks parts of, keep its place? Renewed
+    /// while it gains layers or fetches; after [`CARRIER_PATIENCE`] with
+    /// neither it is passed over for [`PASSED_OVER_FOR`] — a machine whose
+    /// budget or disk refuses its run says nothing, and would hold its layers
+    /// "covered" for ever. A card busy with its OTHER planned runs keeps this
+    /// one waiting up to [`RUN_QUEUED_FOR`] ([`run_lease`]).
+    fn planned_card_keeps_its_place(
+        &self,
+        model: &ModelId,
+        card: &Card,
+        parts: &[Part],
+        (x, e): (u32, u32),
+        layers: u32,
+    ) -> bool {
+        let book = &self.card_range_book;
+        let key = (model.clone(), card.node.clone());
+        let now = Instant::now();
+        // Progress INSIDE the run renews it: a machine fetching other parts
+        // of the model by older rules is not fetching its run.
+        let held_layers = layers_held(parts, &card.held, x, e);
+        let fetching = parts.iter().zip(&card.fetching).any(|(p, &f)| {
+            f && crate::inference::split::part_serves_layers((p.start, p.end), x, e, layers)
+        });
+        let lease = book.leases.get(&key).map(|l| *l);
+        let busy_at = book.busy.get(&card.node).map(|t| *t);
+        let (lapsed, renewed) = run_lease(lease, held_layers, fetching, busy_at, now);
+        if let Some(renewed) = renewed {
+            book.leases.insert(key.clone(), renewed);
+            if lease.is_some() {
+                book.busy.insert(card.node.clone(), now);
+            }
+        }
+        if lapsed {
+            tracing::info!(
+                model = %model,
+                machine = %card.node,
+                "DIAG: a card planned a run of this model has fetched none of it — planning the \
+                 card ranges without it for a while (#506)"
+            );
+            book.leases.remove(&key);
+            book.passed_over_until.insert(key, now + PASSED_OVER_FOR);
+        }
+        !lapsed
+    }
+
+    /// The parts of this node's run of `manifest`'s card ranges. `None`: no
+    /// plan, or this node is planned no run; the model's parts are then
+    /// today's rules' to place (and prune still gives back a copy the
+    /// target's worth of other cards hold in their runs). The download pass
+    /// fetches what of it this node lacks, past the replica target and the
+    /// ring, and nothing else of the model but a hole or a part below the
+    /// replica floor.
+    pub(in crate::model::auto_manage) fn this_nodes_card_run(
+        &self,
+        manifest: &ModelManifest,
+    ) -> Option<HashSet<u32>> {
+        let plan = self.card_ranges(manifest)?;
+        let local = self.shared_state.identity.node_id();
+        let run = plan.run_of(local)?;
+        Some(parts_touching(manifest, run).into_iter().collect())
+    }
+
+    /// What this node's copy of `shard_id` is to its model's card ranges —
+    /// asked by prune (`copy_kept_because`) and, through it, by the download
+    /// pass before a fetch: the plan counts in-flight parts as held, so the
+    /// answer before a fetch is the answer after it.
+    pub(in crate::model::auto_manage) fn card_range_copy(
+        &self,
+        shard_id: &ShardId,
+    ) -> CardRangeCopy {
+        if shard_id.index == MMPROJ_SHARD_INDEX {
+            return CardRangeCopy::NotPlanned;
+        }
+        let Some(manifest) = self
+            .shared_state
+            .model_registry
+            .get_manifest(&shard_id.model_id)
+        else {
+            return CardRangeCopy::NotPlanned;
+        };
+        let Some(plan) = self.card_ranges(&manifest) else {
+            return CardRangeCopy::NotPlanned;
+        };
+        let local = self.shared_state.identity.node_id();
+        if !plan.weighed.contains(local) {
+            return CardRangeCopy::NotPlanned;
+        }
+        let touches = |run: (u32, u32)| parts_touching(&manifest, run).contains(&shard_id.index);
+        if plan.run_of(local).is_some_and(touches) {
+            return CardRangeCopy::InThisRun;
+        }
+        let holders = self.shared_state.model_registry.shard_holders(shard_id);
+        // Only a machine placing its parts by the ranges keeps a part for
+        // being in its run.
+        let held_in_runs = plan
+            .runs
+            .iter()
+            .filter(|(node, run)| {
+                node != local
+                    && plan.follow.contains(node)
+                    && holders.contains(node)
+                    && touches(*run)
+            })
+            .count();
+        // Two holders whose views of each other's runs differ (gossip lags)
+        // could each count the other as the keeper and both give theirs
+        // back: the copies go back lowest-ranked first, so the first
+        // `copies` holders by the rank every holder computes alike keep
+        // theirs whatever either view says (`coverage::kept_by_rank`,
+        // `AutoShardManager::rank_by`: by the model only where every holder
+        // follows the ranges, else by the part as older releases rank). A
+        // holder whose advertisement this node has not seen reads as one that
+        // does not follow them, so two nodes knowing different things of the
+        // same holders can still rank apart — here that costs at most an
+        // off-run copy: every give-back first needs `copies` OTHER cards
+        // holding the part inside their runs (the line below).
+        if held_in_runs >= plan.copies as usize
+            && !super::kept_by_rank(
+                shard_id,
+                &holders,
+                local,
+                plan.copies as usize,
+                self.rank_by(&holders),
+            )
+        {
+            CardRangeCopy::Surplus
+        } else {
+            CardRangeCopy::OutsideTheRun
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plan_card_ranges, run_lease, windows, Card, Part};
+    use super::{CARRIER_PATIENCE, RUN_QUEUED_FOR};
+    use crate::types::NodeId;
+
+    /// A card planned runs of many models fetches a few parts at a time: a
+    /// run with no progress of its own waits while the card is busy with its
+    /// other runs, but only up to `RUN_QUEUED_FOR`, and a card busy with
+    /// nothing lapses at `CARRIER_PATIENCE` as before (2026-11-30: the live
+    /// node's 27B and 0.5B runs lapsed while it fetched its 14B run).
+    #[test]
+    fn a_run_waits_while_its_card_fetches_its_other_runs_but_not_for_ever() {
+        let t0 = std::time::Instant::now();
+        let min = std::time::Duration::from_secs(60);
+        let first = run_lease(None, 4, false, None, t0);
+        assert_eq!(
+            first,
+            (false, Some((t0 + CARRIER_PATIENCE, 4))),
+            "first sight starts the lease"
+        );
+        let lease = first.1;
+        // Its own progress renews it.
+        let grew = run_lease(lease, 8, false, None, t0 + 5 * min);
+        assert_eq!(grew, (false, Some((t0 + 5 * min + CARRIER_PATIENCE, 8))));
+        // Past its deadline with no progress anywhere: lapsed, as before.
+        let idle = t0 + CARRIER_PATIENCE + min;
+        assert_eq!(
+            run_lease(lease, 4, false, None, idle),
+            (true, None),
+            "an idle card lapses"
+        );
+        // `idle` is CARRIER_PATIENCE + 1 min after t0.
+        let stale_busy = Some(t0);
+        assert!(
+            run_lease(lease, 4, false, stale_busy, idle).0,
+            "busy too long ago is idle"
+        );
+        // Past it while the card fetches another run: kept, without renewing.
+        let busy = Some(t0 + CARRIER_PATIENCE);
+        assert_eq!(
+            run_lease(lease, 4, false, busy, idle),
+            (false, None),
+            "a busy card's queue waits"
+        );
+        // But not past RUN_QUEUED_FOR after its own last progress.
+        let late = t0 + RUN_QUEUED_FOR + min;
+        assert!(
+            run_lease(lease, 4, false, Some(t0 + RUN_QUEUED_FOR), late).0,
+            "and not for ever"
+        );
+    }
+
+    const GB: u64 = 1 << 30;
+
+    /// A 32-layer model in eight 4-layer parts of 1 GB.
+    fn parts() -> Vec<Part> {
+        (0..8)
+            .map(|i| Part {
+                index: i,
+                start: i * 4,
+                end: i * 4 + 4,
+                size: GB,
+            })
+            .collect()
+    }
+
+    fn card(byte: u8, layers: u32, has: &[u32]) -> Card {
+        let has: Vec<bool> = (0..8).map(|i| has.contains(&i)).collect();
+        Card {
+            node: NodeId([byte; 32]),
+            layers,
+            held: has.clone(),
+            fetching: vec![false; has.len()],
+            has,
+            disk_bytes: 100 * GB,
+            rank: [byte; 32],
+            before: None,
+            follows: true,
+            processor: false,
+        }
+    }
+
+    fn coverage(runs: &[Option<(u32, u32)>]) -> Vec<u32> {
+        let mut c = vec![0; 32];
+        for &(x, e) in runs.iter().flatten() {
+            for l in x..e {
+                c[l as usize] += 1;
+            }
+        }
+        c
+    }
+
+    fn processor(byte: u8, layers: u32, has: &[u32]) -> Card {
+        Card {
+            processor: true,
+            ..card(byte, layers, has)
+        }
+    }
+
+    /// #532: a processor computer holding parts scattered over a model (the
+    /// Thai computer's 70B parts, exactly the gaps around this laptop's) is
+    /// planned ONE run of its memory's width, over the layers the cards
+    /// leave short, and never before a card: ranked above the card here, it
+    /// would otherwise take the first window and push the card past it.
+    #[test]
+    fn a_processor_computer_takes_one_run_where_the_cards_leave_layers_short() {
+        let cpu = processor(9, 16, &[1, 3, 5, 7]);
+        let gpu = card(1, 16, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[cpu.clone(), gpu.clone()], 1);
+        assert_eq!(runs, vec![Some((16, 32)), Some((0, 16))]);
+        // The cards cover every layer: no processor run.
+        let whole = card(1, 32, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[cpu, whole], 1);
+        assert_eq!(runs, vec![None, Some((0, 32))]);
+        // Memory for the whole model, eight layers short: it fetches those
+        // eight, not the model.
+        let roomy = processor(9, 32, &[]);
+        let wide = card(1, 24, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[roomy, wide], 1);
+        assert_eq!(runs, vec![Some((24, 32)), Some((0, 24))]);
+    }
+
+    /// The replica target is the cards' (pre-release review, 2026-12-01): at
+    /// the default of two copies, a processor with memory for the whole model
+    /// still fetches only the layers no machine holds — the eight a card
+    /// leaves, not a second copy of the 24 it runs. Planned toward two, it was
+    /// given all 32 wherever a card covered part of a model.
+    #[test]
+    fn a_processor_lifts_only_the_layers_no_machine_holds_at_any_replica_target() {
+        let roomy = processor(9, 32, &[]);
+        let wide = card(1, 24, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[roomy.clone(), wide], 2);
+        assert_eq!(runs, vec![Some((24, 32)), Some((0, 24))]);
+        // A card covering every layer once leaves a processor nothing.
+        let whole = card(1, 32, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[roomy, whole], 2);
+        assert_eq!(runs, vec![None, Some((0, 32))]);
+    }
+
+    /// A settled processor computer whose memory holds the whole model is not
+    /// planned the whole model (pre-commit review, 2026-12-01): its held run
+    /// is marked first, the card joins beside it, and it then grows only over
+    /// layers still short. Planned before the cards against an empty count, it
+    /// was given all 32 layers, the 16 it lacked to fetch.
+    #[test]
+    fn a_settled_processor_is_not_widened_past_what_the_cards_leave_short() {
+        let cpu = processor(9, 32, &[0, 1, 2, 3]);
+        let gpu = card(1, 16, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[cpu.clone(), gpu], 1);
+        assert_eq!(runs, vec![Some((0, 16)), Some((16, 32))]);
+        // Alone, the layers it lacks are short: it grows over them.
+        let runs = plan_card_ranges(32, &parts(), &[cpu], 1);
+        assert_eq!(runs, vec![Some((0, 32))]);
+    }
+
+    /// A processor computer already holding a run stays on it, and a card
+    /// joining takes the layers it leaves short when the cards' own count
+    /// ties — a run on each, not both on the same layers and the rest on none.
+    #[test]
+    fn a_card_joining_takes_the_layers_a_settled_processor_run_leaves() {
+        let cpu = processor(9, 16, &[0, 1, 2, 3]);
+        let gpu = card(1, 16, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[cpu, gpu], 1);
+        assert_eq!(runs, vec![Some((0, 16)), Some((16, 32))]);
+    }
+
+    #[test]
+    fn windows_are_whole_parts_no_wider_than_the_card() {
+        let any = |_: u32, _: u32| true;
+        assert_eq!(
+            windows(&parts(), 32, 10, any),
+            vec![
+                (0, 8),
+                (4, 12),
+                (8, 16),
+                (12, 20),
+                (16, 24),
+                (20, 28),
+                (24, 32),
+                (28, 32)
+            ]
+        );
+        assert!(
+            windows(&parts(), 32, 3, any).is_empty(),
+            "a part wider than the card starts none"
+        );
+        // A window the disk cannot take is cut back to the widest it can.
+        assert_eq!(
+            windows(&parts(), 32, 10, |x, e| x != 0 || e <= 4),
+            vec![
+                (0, 4),
+                (4, 12),
+                (8, 16),
+                (12, 20),
+                (16, 24),
+                (20, 28),
+                (24, 32),
+                (28, 32)
+            ]
+        );
+    }
+
+    /// A card planned a run its disk narrowed keeps it while the parts
+    /// download: their bytes are not yet off its advertised room, and counted
+    /// as room they widened the run, which narrowed again as they landed.
+    #[test]
+    fn a_run_the_disk_narrowed_stays_put_while_its_parts_download() {
+        let mut c = card(1, 16, &[]);
+        c.disk_bytes = 2 * GB;
+        let first = plan_card_ranges(32, &parts(), &[c.clone()], 1);
+        assert_eq!(first, vec![Some((0, 8))]);
+        // Both parts of the run start downloading; the room is unchanged.
+        c.fetching = (0..8).map(|i| i < 2).collect();
+        c.has = c.fetching.clone();
+        c.before = first[0];
+        assert_eq!(
+            plan_card_ranges(32, &parts(), &[c], 1),
+            vec![Some((0, 8))],
+            "two gigabytes downloading leave no room for two more"
+        );
+    }
+
+    /// A card that can fetch nothing is planned the run it holds, not the
+    /// stub at the model's end (2026-11-28: this laptop held layers 0-21 of
+    /// the 27B, its disk under the reserve, and was planned layer 63 alone).
+    #[test]
+    fn a_card_that_can_fetch_nothing_is_planned_the_run_it_holds() {
+        let mut c = card(1, 16, &[0, 1, 2, 7]);
+        c.disk_bytes = 0;
+        assert_eq!(
+            plan_card_ranges(32, &parts(), &[c], 1),
+            vec![Some((0, 12))],
+            "its twelve held layers, not the four at the end"
+        );
+    }
+
+    /// Three empty cards of 12 layers and a target of one copy: the runs
+    /// stagger and every layer is on a card — where one part at a time (the
+    /// score, the ring) gave each card scattered parts.
+    #[test]
+    fn empty_cards_take_staggered_runs_that_cover_every_layer() {
+        let cards = [card(1, 12, &[]), card(2, 12, &[]), card(3, 12, &[])];
+        let runs = plan_card_ranges(32, &parts(), &cards, 1);
+        assert!(runs.iter().all(Option::is_some), "{runs:?}");
+        assert!(coverage(&runs).iter().all(|&c| c >= 1), "{runs:?}");
+        // Three cards of 12 cover 32 layers once with 4 to spare: no layer
+        // three deep.
+        assert!(coverage(&runs).iter().all(|&c| c <= 2), "{runs:?}");
+    }
+
+    /// Two copies asked of four 16-layer cards: every layer on two cards.
+    /// Control: at one copy two cards suffice and the other two are not
+    /// planned — the model has its copies without them.
+    #[test]
+    fn a_target_of_two_puts_every_layer_on_two_cards() {
+        let cards = [
+            card(1, 16, &[]),
+            card(2, 16, &[]),
+            card(3, 16, &[]),
+            card(4, 16, &[]),
+        ];
+        let runs = plan_card_ranges(32, &parts(), &cards, 2);
+        assert!(coverage(&runs).iter().all(|&c| c == 2), "{runs:?}");
+
+        let runs = plan_card_ranges(32, &parts(), &cards, 1);
+        assert_eq!(runs.iter().flatten().count(), 2, "{runs:?}");
+        assert!(coverage(&runs).iter().all(|&c| c == 1), "{runs:?}");
+    }
+
+    /// A card holding a run of its card's worth keeps it, whatever its rank:
+    /// a machine joining moves nobody. The empty card fills what it leaves.
+    #[test]
+    fn a_settled_run_keeps_its_place_and_a_newcomer_fills_the_rest() {
+        // Ranked below the newcomer, it would otherwise be placed after it.
+        let settled = card(1, 16, &[0, 1, 2, 3]);
+        let newcomer = card(9, 16, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[settled, newcomer], 1);
+        assert_eq!(runs, vec![Some((0, 16)), Some((16, 32))]);
+    }
+
+    /// A whole copy on a card short of the model is planned AFTER the runs
+    /// that can stand in one place only, so it covers what they leave — the
+    /// 27B's case: the Belgian 4050's 0-5 and this node's 0-9 at its start,
+    /// the US 5080 holding it whole.
+    #[test]
+    fn a_whole_copy_covers_what_the_settled_runs_leave() {
+        let whole = || card(9, 16, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        let start = || card(1, 12, &[0, 1, 2]);
+        let runs = plan_card_ranges(32, &parts(), &[whole(), start()], 1);
+        assert_eq!(runs[1], Some((0, 12)), "{runs:?}");
+        let (x, _) = runs[0].expect("the whole copy is planned");
+        assert!(x >= 12, "it goes where the start's run is not: {runs:?}");
+        // What the two leave, a third card covers.
+        let runs = plan_card_ranges(32, &parts(), &[whole(), start(), card(5, 8, &[])], 1);
+        assert!(coverage(&runs).iter().all(|&c| c >= 1), "{runs:?}");
+    }
+
+    /// The Australian 3060's case: scattered parts are no run, so the card is
+    /// a newcomer and takes the window the others leave weakest — what it
+    /// holds there counts only as a tie-break.
+    #[test]
+    fn scattered_parts_do_not_pin_a_card_to_them() {
+        let start = card(1, 16, &[0, 1, 2, 3]);
+        let scattered = card(2, 16, &[0, 2, 5]);
+        let runs = plan_card_ranges(32, &parts(), &[start, scattered], 1);
+        assert_eq!(runs[1], Some((16, 32)), "{runs:?}");
+    }
+
+    /// The night of 2026-11-27, on the 27B's own parts (64 layers, 32 parts,
+    /// the head past the last layer): this node's 8 GB card holding parts
+    /// 0-9 and 30-31, the Belgian 4050 0-5, 13, 17 and 18, the US 5080 all
+    /// of it, the Australian 3060 parts 0, 7, 12, 15 and 30 — nothing a card
+    /// could run but the first two's starts. Card widths as their cards hold
+    /// the model (about 22, 15, 46 and 38 layers). Planned, every layer is on
+    /// a card, the 5080 covers the end, and the 3060 is given ONE run of its
+    /// card's width — 38 layers it can serve, where it served none.
+    #[test]
+    fn the_27b_field_case_gives_every_card_one_run() {
+        let bounds = [
+            0, 1, 3, 5, 7, 9, 11, 13, 15, 18, 21, 24, 27, 30, 33, 35, 37, 39, 41, 43, 45, 47, 49,
+            51, 53, 55, 57, 59, 61, 62, 63, 64, 65,
+        ];
+        let parts: Vec<Part> = bounds
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| Part {
+                index: i as u32,
+                start: w[0],
+                end: w[1],
+                size: GB / 2,
+            })
+            .collect();
+        let card = |byte: u8, layers: u32, has: &[u32]| {
+            let has: Vec<bool> = (0..32).map(|i| has.contains(&i)).collect();
+            Card {
+                node: NodeId([byte; 32]),
+                layers,
+                held: has.clone(),
+                fetching: vec![false; 32],
+                has,
+                disk_bytes: 100 * GB,
+                rank: [byte; 32],
+                before: None,
+                follows: true,
+                processor: false,
+            }
+        };
+        let here = card(1, 22, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 31]);
+        let belgium = card(2, 15, &[0, 1, 2, 3, 4, 5, 13, 17, 18]);
+        let us = card(3, 46, &(0..32).collect::<Vec<u32>>());
+        let australia = card(4, 38, &[0, 7, 12, 15, 30]);
+        let runs = plan_card_ranges(64, &parts, &[here, belgium, us, australia], 3);
+        let mut coverage = vec![0; 64];
+        for &(x, e) in runs.iter().flatten() {
+            for l in x..e {
+                coverage[l as usize] += 1;
+            }
+        }
+        assert!(coverage.iter().all(|&c| c >= 1), "{runs:?}");
+        assert_eq!(runs[0], Some((0, 21)), "this node keeps what it holds");
+        assert_eq!(runs[1], Some((0, 15)), "so does the 4050");
+        assert_eq!(
+            runs[2].map(|r| r.1),
+            Some(64),
+            "the whole copy covers the end"
+        );
+        let (x, e) = runs[3].expect("the 3060 is planned");
+        assert!(e - x >= 36, "one run of its card's width: {runs:?}");
+    }
+
+    /// A card is planned only where its disk takes what it lacks of the run:
+    /// with none, nowhere; with two parts' room, two parts' run — or the four
+    /// it holds half of.
+    #[test]
+    fn a_card_is_planned_only_where_its_disk_takes_the_run() {
+        let with_disk = |disk: u64, has: &[u32]| {
+            let mut c = card(1, 16, has);
+            c.disk_bytes = disk;
+            c
+        };
+        let plan = |c: Card| plan_card_ranges(32, &parts(), &[c], 1);
+        assert_eq!(plan(with_disk(0, &[])), vec![None]);
+        assert_eq!(plan(with_disk(2 * GB, &[])), vec![Some((0, 8))]);
+        assert_eq!(plan(with_disk(2 * GB, &[6, 7])), vec![Some((16, 32))]);
+    }
+
+    /// A card part-way through the run it was planned keeps it when another
+    /// card settles meanwhile (pre-release review, 2026-11-27): without the
+    /// last plan's runs the first card re-windowed onto the layers the
+    /// settling card left weakest, and the second onto a run its one part
+    /// starts — gigabytes fetched for runs nobody then ran.
+    #[test]
+    fn a_card_part_way_through_its_run_keeps_it_when_another_settles() {
+        let cards = |has: [&[u32]; 3]| {
+            [
+                card(3, 16, has[0]),
+                card(2, 16, has[1]),
+                card(1, 16, has[2]),
+            ]
+        };
+        let first = plan_card_ranges(32, &parts(), &cards([&[], &[], &[]]), 2);
+        assert_eq!(first, vec![Some((0, 16)), Some((16, 32)), Some((0, 16))]);
+        // Each fetched the first part of its run; the third two, so it is
+        // settled and planned first.
+        let mut later = cards([&[0], &[4], &[0, 1]]);
+        let without = plan_card_ranges(32, &parts(), &later, 2);
+        assert_ne!(
+            without, first,
+            "the case: forgetting the last plan moves runs"
+        );
+        for (c, run) in later.iter_mut().zip(&first) {
+            c.before = *run;
+        }
+        assert_eq!(plan_card_ranges(32, &parts(), &later, 2), first);
+    }
+
+    /// A machine that does not place by the ranges is weighed only for the
+    /// run it HOLDS — as cover, never planned a part to fetch: scattered
+    /// parts or none, it is planned nothing.
+    #[test]
+    fn a_machine_that_does_not_follow_is_weighed_only_for_the_run_it_holds() {
+        let old = |byte, has: &[u32]| {
+            let mut c = card(byte, 16, has);
+            c.follows = false;
+            c
+        };
+        let runs = plan_card_ranges(
+            32,
+            &parts(),
+            &[
+                old(5, &[0, 1]),
+                old(4, &[2, 5]),
+                old(3, &[]),
+                card(1, 16, &[]),
+            ],
+            1,
+        );
+        assert_eq!(runs[0], Some((0, 8)), "the run it holds, and no wider");
+        assert_eq!(runs[1], None, "scattered parts are no run");
+        assert_eq!(runs[2], None, "nothing held, nothing planned");
+        assert_eq!(
+            runs[3],
+            Some((8, 24)),
+            "the follower takes what is left weakest"
+        );
+    }
+}
+
+#[cfg(test)]
+mod manager_tests {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::Arc;
+
+    use super::super::super::test_support::{
+        capability, holds, ids_ranked_above, make_test_manager_with_config, offered,
+        peer_with_disk, peer_with_id, register_manifest_with_sized_shards,
+    };
+    use super::super::super::AutoShardManager;
+    use super::CardRangeCopy;
+    use crate::config::Config;
+    use crate::daemon::SharedState;
+    use crate::types::{GpuInfo, ModelId, NodeCapability, NodeId, ShardId};
+
+    const MIB: u64 = 1024 * 1024;
+    /// What a holder's admission charges: 300 MB + 200 MB a layer.
+    const CURVE: (u64, u64) = (300, 200);
+    fn ceiling_for(layers: u64) -> u64 {
+        CURVE.0 + CURVE.1 * layers
+    }
+
+    struct Fleet {
+        state: Arc<SharedState>,
+        manager: AutoShardManager,
+        mid: ModelId,
+        /// Holds the model whole on a card of 12 of its 32 layers.
+        whole: NodeId,
+    }
+
+    impl Fleet {
+        fn part(&self, index: u32) -> ShardId {
+            ShardId {
+                model_id: self.mid.clone(),
+                index,
+            }
+        }
+
+        fn local(&self) -> NodeId {
+            self.state.identity.node_id().clone()
+        }
+
+        /// This node's run, computed afresh.
+        fn run(&self) -> Option<Vec<u32>> {
+            self.manager.forget_card_ranges();
+            let manifest = self.state.model_registry.get_manifest(&self.mid).unwrap();
+            self.manager.this_nodes_card_run(&manifest).map(|run| {
+                let mut run: Vec<u32> = run.into_iter().collect();
+                run.sort_unstable();
+                run
+            })
+        }
+
+        fn sheds(&self, index: u32, holders: &[NodeId]) -> bool {
+            self.manager.forget_card_ranges();
+            self.manager
+                .would_shed_copy(&self.part(index), holders, 0.0, &[])
+        }
+    }
+
+    /// Three cards of 12 of a 32-layer model somebody asked for: one holds it
+    /// whole (and runs it whole beside its processor for less than any chain,
+    /// so no chain is planned — the 27B's US 5080), this node and another hold
+    /// nothing. Nothing is near.
+    fn fleet() -> Fleet {
+        fleet_with(true)
+    }
+
+    /// [`fleet`], the whole holder ranked above this node for the model or
+    /// below it. This node's identity is random, and over EIGHT parts by both
+    /// ranks one near the top (or bottom) has no id of the million above (or
+    /// below) it in a few percent of runs (the suite met one, 2026-11-27): it
+    /// is drawn again, as `coverage`'s fixtures do (gotcha #1103).
+    fn fleet_with(whole_ranked_above: bool) -> Fleet {
+        loop {
+            if let Some(fleet) = fleet_drawn(whole_ranked_above) {
+                return fleet;
+            }
+        }
+    }
+
+    fn fleet_drawn(whole_ranked_above: bool) -> Option<Fleet> {
+        let mut config = Config::default();
+        config.auto_manage.min_replicas = 1;
+        let (state, manager) = make_test_manager_with_config(config);
+        state.models.auto_manage_default_model_cap.store(0, Relaxed);
+        let ranges: Vec<(u32, u32)> = (0..8).map(|i| (i * 4, i * 4 + 4)).collect();
+        let mid = register_manifest_with_sized_shards(&state, "ranged", 32, &ranges, 500 * MIB);
+        state
+            .model_process_pool
+            .test_cost_curve
+            .insert(mid.clone(), CURVE);
+        let with_card = |c: &mut NodeCapability| {
+            c.gpu = Some(GpuInfo {
+                name: "card".to_string(),
+                vram_total_mb: ceiling_for(12),
+                vram_available_mb: ceiling_for(12),
+                compute_capability: None,
+                memory_bandwidth_gbps: 0.0,
+            });
+            c.est_tokens_per_sec_7b = 56.0;
+            c.processor_tokens_per_sec_7b = Some(20.0);
+            c.features |= swarmllm_types::node::features::CARD_RANGES;
+        };
+        let mut own = capability(Some(ceiling_for(32)), 100_000);
+        with_card(&mut own);
+        state.local_capability.store(Some(Arc::new(own)));
+        // Ranked above this node for the model, so a copy both hold that the
+        // whole holder runs is this node's to give back (`kept_by_rank`).
+        let parts: Vec<ShardId> = (0..8)
+            .map(|index| ShardId {
+                model_id: mid.clone(),
+                index,
+            })
+            .collect();
+        let local = state.identity.node_id().clone();
+        let whole_id = if whole_ranked_above {
+            ids_ranked_above(&local, &parts, 1)?[0].clone()
+        } else {
+            (0u32..1_000_000)
+                .map(|i| NodeId(*blake3::hash(&i.to_le_bytes()).as_bytes()))
+                .find(|id| {
+                    parts.iter().all(|p| {
+                        crate::model::auto_manage::test_support::ranked_above_both_ways(
+                            p, &local, id,
+                        )
+                    })
+                })?
+        };
+        let whole = peer_with_id(&state, whole_id, Some(ceiling_for(32)), 100_000);
+        let other = peer_with_disk(&state, 2, Some(ceiling_for(32)), 100_000);
+        for peer in [&whole, &other] {
+            with_card(
+                state
+                    .peer_registry
+                    .get_mut(peer)
+                    .unwrap()
+                    .capability
+                    .as_mut()
+                    .unwrap(),
+            );
+        }
+        holds(&state, &mid, &whole, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        state
+            .region_demand
+            .insert((mid.clone(), "BE".to_string()), 2.0);
+        let mut trust = crate::types::ModelTrustInfo::new_discovered();
+        trust.trust_level = crate::types::ModelTrustLevel::DemandVerified;
+        state.models.model_trust.insert(mid.clone(), trust);
+        Some(Fleet {
+            state,
+            manager,
+            mid,
+            whole,
+        })
+    }
+
+    /// #506: this node's card is planned ONE run of three whole parts, where
+    /// the whole copy's run is not, and the download pass offers exactly that
+    /// run — where before it offered nothing (every part's one holder met the
+    /// target) or, past the ring, parts one at a time.
+    #[test]
+    fn a_card_fetches_its_run_of_the_model_and_nothing_else() {
+        let f = fleet();
+        assert!(
+            !f.manager
+                .chain_planned_for(&f.state.model_registry.get_manifest(&f.mid).unwrap()),
+            "no chain: the whole holder runs it for less"
+        );
+        let run = f.run().expect("this card is weighed");
+        assert_eq!(run.len(), 3, "a 12-layer card, 4-layer parts: {run:?}");
+        assert!(
+            run.windows(2).all(|w| w[1] == w[0] + 1),
+            "one contiguous run: {run:?}"
+        );
+        assert!(run[0] >= 3, "not where the whole copy's run is: {run:?}");
+        f.manager.forget_card_ranges();
+        assert_eq!(offered(&f.manager, &f.state), run);
+    }
+
+    /// Prune keeps this card's run and gives back a part outside it that the
+    /// target's worth of other cards hold inside theirs — the copy the count
+    /// alone kept (two holders, a target of one, no disk pressure). A part
+    /// outside the run that no other card holds inside its own stays.
+    #[test]
+    fn prune_keeps_the_run_and_gives_back_a_copy_other_cards_run() {
+        let f = fleet();
+        let run = f.run().expect("this card is weighed");
+        let mut held = run.clone();
+        held.push(0);
+        holds(&f.state, &f.mid, &f.local(), &held);
+        let run_after = f.run().expect("still weighed");
+        assert_eq!(run_after, run, "holding its run settles it there");
+        for &index in &run {
+            assert!(
+                !f.sheds(index, &[f.local(), f.whole.clone()]),
+                "part {index} of the run is kept"
+            );
+        }
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(0)),
+            CardRangeCopy::Surplus,
+            "part 0 is in the whole copy's run, and held there"
+        );
+        assert!(
+            !f.sheds(0, &[f.local(), f.whole.clone()]),
+            "...but never the last copy near this node (no region known: two \
+             other holders under 200 ms)"
+        );
+        let near = peer_with_disk(&f.state, 9, Some(ceiling_for(32)), 100_000);
+        holds(&f.state, &f.mid, &near, &[0]);
+        assert!(
+            f.sheds(0, &[f.local(), f.whole.clone(), near]),
+            "a copy no card here runs, that another card runs, goes"
+        );
+        // A part in no run of a card holding it — the other card's, which it
+        // does not hold yet — is no surplus: nobody runs it from a card.
+        let manifest = f.state.model_registry.get_manifest(&f.mid).unwrap();
+        f.manager.forget_card_ranges();
+        let plan = f.manager.card_ranges(&manifest).expect("a plan");
+        let (wx, we) = plan.run_of(&f.whole).expect("the whole copy is planned");
+        let outside: Vec<u32> = (0..8)
+            .filter(|i| !run.contains(i) && (i * 4 >= we || i * 4 + 4 <= wx))
+            .collect();
+        assert!(!outside.is_empty(), "{plan:?}");
+        for index in outside {
+            assert_eq!(
+                f.manager.card_range_copy(&f.part(index)),
+                CardRangeCopy::OutsideTheRun,
+                "part {index}: {plan:?}"
+            );
+        }
+    }
+
+    /// A peer on an older release (no `features::CARD_RANGES`) fetches by its
+    /// own rules: its whole copy still counts as a run where it lies, but no
+    /// copy is given back for being in its run — it keeps none for that.
+    #[test]
+    fn a_peer_that_does_not_place_by_the_ranges_keeps_nothing_for_them() {
+        let f = fleet();
+        for peer in f.state.peer_registry.iter_mut() {
+            let mut entry = peer;
+            if let Some(c) = entry.value_mut().capability.as_mut() {
+                c.features &= !swarmllm_types::node::features::CARD_RANGES;
+            }
+        }
+        let run = f.run().expect("this card is still planned");
+        let mut held = run.clone();
+        held.push(0);
+        holds(&f.state, &f.mid, &f.local(), &held);
+        f.manager.forget_card_ranges();
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(0)),
+            CardRangeCopy::OutsideTheRun,
+            "the whole copy's run is not kept by the ranges there"
+        );
+        assert!(
+            !f.manager
+                .card_range_copy(&f.part(0))
+                .eq(&CardRangeCopy::Surplus),
+            "nothing given back on an older peer's account"
+        );
+        let manifest = f.state.model_registry.get_manifest(&f.mid).unwrap();
+        f.manager.forget_card_ranges();
+        let plan = f.manager.card_ranges(&manifest).expect("a plan");
+        assert!(
+            plan.run_of(&f.whole).is_some(),
+            "a run it holds whole is weighed where it lies: {plan:?}"
+        );
+    }
+
+    /// The copy two holders both hold outside their runs goes back from the
+    /// lower-ranked one only: the higher keeps it whatever its view of the
+    /// runs says (two views counting each other as the keeper gave both back).
+    #[test]
+    fn a_surplus_copy_is_never_given_back_by_the_holder_ranked_to_keep_it() {
+        let f = fleet();
+        let run = f.run().expect("this card is weighed");
+        let mut held = run.clone();
+        held.push(0);
+        holds(&f.state, &f.mid, &f.local(), &held);
+        f.manager.forget_card_ranges();
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(0)),
+            CardRangeCopy::Surplus
+        );
+        // The same copy, the whole holder ranked BELOW this node for the
+        // model: this node is the first of part 0's holders, and keeps it.
+        let g = fleet_with(false);
+        let run = g.run().expect("this card is weighed");
+        let mut held = run.clone();
+        held.push(0);
+        holds(&g.state, &g.mid, &g.local(), &held);
+        g.manager.forget_card_ranges();
+        assert_eq!(
+            g.manager.card_range_copy(&g.part(0)),
+            CardRangeCopy::OutsideTheRun,
+            "this node is ranked first among part 0's holders: it keeps it"
+        );
+    }
+
+    /// The whole holder's word on the model (#452): held since `held_since`,
+    /// last served for another computer at `served` (Unix seconds, 0 = never).
+    fn whole_holder_says(f: &Fleet, held_since: i64, served: i64) {
+        let entry = crate::types::ModelServed {
+            model_id: f.mid.0.clone(),
+            held_since: crate::types::ModelServed::day_of(held_since),
+            served: crate::types::ModelServed::day_of(served),
+            gave_back_unused: 0,
+            served_since: 0,
+        };
+        f.state
+            .peer_registry
+            .get_mut(&f.whole)
+            .unwrap()
+            .capability
+            .as_mut()
+            .unwrap()
+            .models_served = Some(vec![entry]);
+    }
+
+    /// #506 for a model NOBODY asks for now (user, 2026-11-30: "pickup popular
+    /// models swarmwide not just ones they are requested for"): the cards
+    /// split it where the swarm served it within the quiet window, or where
+    /// people run it outside the swarm and the swarm has not tried it — and
+    /// not where it was tried and nobody ran it, nor on no reading at all.
+    #[test]
+    fn the_cards_split_a_model_the_swarm_uses_whoever_asks() {
+        const DAY: i64 = 86_400;
+        let f = fleet();
+        f.state.region_demand.clear();
+        assert!(!f.manager.asked_for(&f.mid), "fixture: nobody asks");
+        let now = chrono::Utc::now().timestamp();
+        whole_holder_says(&f, now - 30 * DAY, now - DAY);
+        let run = f
+            .run()
+            .expect("served yesterday: this card is planned its run");
+        assert_eq!(run.len(), 3, "{run:?}");
+        // A peer placing by the ranges only for what is asked for keeps no run
+        // of this model: its copy is never counted as the keeper of ours.
+        let mut held = run.clone();
+        held.push(0);
+        holds(&f.state, &f.mid, &f.local(), &held);
+        f.manager.forget_card_ranges();
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(0)),
+            CardRangeCopy::OutsideTheRun,
+            "the whole holder does not plan a model nobody asks for"
+        );
+        f.state
+            .peer_registry
+            .get_mut(&f.whole)
+            .unwrap()
+            .capability
+            .as_mut()
+            .unwrap()
+            .features |= swarmllm_types::node::features::CARD_RANGES_BY_USE;
+        f.manager.forget_card_ranges();
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(0)),
+            CardRangeCopy::Surplus,
+            "...and once it does, part 0 is in its run and held there"
+        );
+        whole_holder_says(&f, now - 30 * DAY, 0);
+        assert_eq!(
+            f.run(),
+            None,
+            "held a month and never served: tried, nobody ran it"
+        );
+        whole_holder_says(&f, now - DAY, 0);
+        assert_eq!(
+            f.run(),
+            None,
+            "on its trial, and no reading of what people run"
+        );
+        f.state.models.hf_popular.store(Arc::new(
+            crate::model::huggingface::popular::PopularSnapshot {
+                bases: vec![crate::model::huggingface::popular::PopularBase {
+                    model_id: f.mid.0.clone(),
+                    ..Default::default()
+                }],
+                fetched_at: now,
+                ..Default::default()
+            },
+        ));
+        assert!(
+            f.run().is_some_and(|run| run.len() == 3),
+            "people run it outside the swarm: planned"
+        );
+        whole_holder_says(&f, now - 30 * DAY, 0);
+        assert_eq!(
+            f.run(),
+            None,
+            "popular outside, but the swarm tried it and nobody ran it"
+        );
+    }
+
+    /// #534: a part of this card's run is no spare for a room asked for
+    /// another model's PLACED part unless that model is asked for more — a tie
+    /// keeps the incumbent, so two models' runs on a full disk no longer take
+    /// each other's places (12-01: Qwen2.5-14B's part 6 given back four times,
+    /// fetched back three). A hole or a scarce part may still take it.
+    #[test]
+    fn a_run_part_makes_room_only_for_a_placed_part_of_a_model_asked_for_more() {
+        use super::super::super::prune::{RoomAsk, PLACED_FOR_A_PLACED_ASK};
+        let f = fleet();
+        let run = f.run().expect("this card is weighed");
+        holds(&f.state, &f.mid, &f.local(), &run);
+        let index = run[0];
+        let other = ModelId("another".to_string());
+        let holders = [f.local(), f.whole.clone()];
+        let why = |placed: bool, demand: f64| {
+            f.manager.forget_card_ranges();
+            let ask = RoomAsk {
+                model: Some(&other),
+                floor: 0,
+                demand,
+                advertised: false,
+                placed,
+            };
+            f.manager.not_spare_for_room(&f.part(index), &holders, &ask)
+        };
+        assert_eq!(
+            why(true, 0.0),
+            Some(PLACED_FOR_A_PLACED_ASK),
+            "a placed part of a model asked for no more: the run part stays"
+        );
+        assert_ne!(
+            why(true, f64::INFINITY),
+            Some(PLACED_FOR_A_PLACED_ASK),
+            "asked for more: it may go"
+        );
+        assert_ne!(
+            why(false, 0.0),
+            Some(PLACED_FOR_A_PLACED_ASK),
+            "a hole or a scarce part may take it"
+        );
+        assert_ne!(
+            f.manager.not_spare_for_room(
+                &f.part((0..8).find(|i| !run.contains(i)).unwrap()),
+                &holders,
+                &RoomAsk {
+                    model: Some(&other),
+                    floor: 0,
+                    demand: 0.0,
+                    advertised: false,
+                    placed: true,
+                }
+            ),
+            Some(PLACED_FOR_A_PLACED_ASK),
+            "a part outside the run is not placed here"
+        );
+    }
+
+    /// This node's own capability says `storage` of its disk.
+    fn local_storage_says(f: &Fleet, storage: crate::types::StorageRoom) {
+        let mut own = (*f.state.local_capability.load_full().expect("fixture")).clone();
+        own.storage = Some(storage);
+        f.state.local_capability.store(Some(Arc::new(own)));
+    }
+
+    /// #537: a full computer is planned a run of a model nobody asks for only
+    /// in its FREE room — prune gives such a run no placed copy and no model
+    /// held whole (#534), so the room it would give back for a part asked for
+    /// more was never this run's (2026-12-02: six such runs on a full node
+    /// lapsed together 28 min after a start). A model somebody asks for is
+    /// still planned in that room.
+    #[test]
+    fn a_full_computer_is_planned_no_run_of_a_model_nobody_asks_for() {
+        use crate::types::{StorageLimitKind, StorageRoom};
+        const DAY: i64 = 86_400;
+        let f = fleet();
+        let full = StorageRoom {
+            limit_mb: 100_000,
+            held_mb: 100_000,
+            spare_mb: 30_000,
+            limited_by: StorageLimitKind::ShareOfDisk,
+        };
+        local_storage_says(&f, full);
+        assert!(
+            f.run().is_some_and(|run| run.len() == 3),
+            "asked for: planned in the room it would give back"
+        );
+        f.state.region_demand.clear();
+        assert!(!f.manager.asked_for(&f.mid), "fixture: nobody asks");
+        let now = chrono::Utc::now().timestamp();
+        whole_holder_says(&f, now - 30 * DAY, now - DAY);
+        assert!(
+            f.run().unwrap_or_default().is_empty(),
+            "nobody asks: no run on room prune would not make for it"
+        );
+        local_storage_says(
+            &f,
+            StorageRoom {
+                limit_mb: 102_000,
+                ..full
+            },
+        );
+        assert!(
+            f.run().is_some_and(|run| run.len() == 3),
+            "2 GB free under its limit: planned its 1.5 GB run"
+        );
+    }
+
+    /// #532: a machine whose models run on its processor is weighed with its
+    /// memory's width, after every card: the two cards' 12 layers each leave
+    /// the model's last eight short, and this computer — memory for all 32 —
+    /// is planned those eight, its two parts, as one run.
+    #[test]
+    fn a_processor_only_machine_is_planned_the_run_the_cards_leave_short() {
+        let f = fleet();
+        let mut own = (*f.state.local_capability.load_full().unwrap()).clone();
+        own.gpu = None;
+        f.state.local_capability.store(Some(Arc::new(own)));
+        assert_eq!(f.run(), Some(vec![6, 7]));
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(6)),
+            CardRangeCopy::InThisRun
+        );
+    }
+
+    /// A card weighed but planned no run leads nothing, so no processor is
+    /// planned without it (pre-release review, 2026-12-01): the one card left
+    /// here has no room on its disk for a part, and this processor computer
+    /// was planned over every layer — the processor-only plan the guard on
+    /// the cards WEIGHED was meant to rule out.
+    #[test]
+    fn a_processor_is_planned_no_run_where_no_card_is() {
+        let f = fleet();
+        let mut own = (*f.state.local_capability.load_full().unwrap()).clone();
+        own.gpu = None;
+        f.state.local_capability.store(Some(Arc::new(own)));
+        // The whole holder runs it on its processor: an older machine, weighed
+        // by no plan.
+        if let Some(mut peer) = f.state.peer_registry.get_mut(&f.whole) {
+            peer.capability.as_mut().unwrap().gpu = None;
+        }
+        // The other card has no room for a part.
+        if let Some(mut peer) = f.state.peer_registry.get_mut(&NodeId([2; 32])) {
+            let c = peer.capability.as_mut().unwrap();
+            c.storage = None;
+            c.disk_available_mb = 0;
+        }
+        assert_eq!(f.run(), None);
+    }
+
+    /// A processor machine the cards leave nothing short for is planned no
+    /// run and weighed by no plan: its parts stay today's rules' to place, as
+    /// before #532.
+    #[test]
+    fn a_processor_only_machine_planned_no_run_is_not_weighed() {
+        let f = fleet();
+        let mut own = (*f.state.local_capability.load_full().unwrap()).clone();
+        own.gpu = None;
+        f.state.local_capability.store(Some(Arc::new(own)));
+        // The whole holder's card now runs it whole.
+        let peer = f.state.peer_registry.get_mut(&f.whole);
+        let mut peer = peer.unwrap();
+        let gpu = peer.capability.as_mut().unwrap().gpu.as_mut().unwrap();
+        gpu.vram_total_mb = ceiling_for(32);
+        gpu.vram_available_mb = ceiling_for(32);
+        drop(peer);
+        assert_eq!(f.run(), None);
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(0)),
+            CardRangeCopy::NotPlanned
+        );
+    }
+}

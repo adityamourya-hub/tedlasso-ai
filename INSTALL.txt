@@ -1,0 +1,46 @@
+SwarmLLM — Quick start
+======================
+
+WINDOWS
+  1. Double-click swarmllm.exe. If Windows says "Windows protected your PC",
+     click "More info", then "Run anyway" (the app isn't registered with
+     Microsoft yet).
+  2. A black window with scrolling text opens. That window IS SwarmLLM:
+     leave it open (minimising is fine). Closing it switches SwarmLLM off.
+
+MAC (Apple chip: the macos-aarch64 download; Intel chip: macos-x86_64)
+  1. Keep this folder in Documents or Downloads — not in Applications,
+     where SwarmLLM cannot update itself.
+  2. Double-click "swarmllm". The first time, macOS blocks it: open
+     System Settings > Privacy & Security (System Preferences > Security
+     & Privacy on older Macs), click "Open Anyway", then double-click it
+     again.
+  3. A Terminal window opens. That is SwarmLLM: leave it open.
+
+LINUX
+  In a terminal, in this folder:   ./swarmllm run
+  The NVIDIA (-cuda) download uses the graphics card once NVIDIA's CUDA 12
+  libraries are installed (Ubuntu or Debian:
+    sudo apt install libcublas12 libcublaslt12 libcurand10 libnvrtc12
+  ). Without them it runs on the processor and its log says what is missing.
+
+THEN
+  SwarmLLM opens in your web browser by itself. If it doesn't, go to
+  http://localhost:8800 — then pick a model and start chatting.
+
+  If SwarmLLM closes straight away, your processor may be older than 2013:
+  download the file ending in -baseline instead.
+
+  Updates install themselves (change this in Settings > Software updates).
+  Your settings and models are kept in:
+    Windows  %APPDATA%\swarmllm
+    Mac      ~/Library/Application Support/swarmllm
+    Linux    ~/.local/share/swarmllm
+  Change settings in the app. (default.toml next to this file is only a
+  reference copy — SwarmLLM does not read it.)
+
+  To uninstall: close SwarmLLM, then delete this folder and the one above.
+
+Help:    https://discord.gg/nq9be3u828
+Guide:   https://enapt.github.io/SwarmLLM/
+Issues:  https://github.com/enapt/SwarmLLM/issues

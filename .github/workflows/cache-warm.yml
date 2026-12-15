@@ -1,0 +1,249 @@
+####################################################################
+# Populate the release build caches on the DEFAULT BRANCH.
+#
+# Why this workflow exists
+# ------------------------
+# `release.yml` only runs on tag pushes. GitHub scopes Actions caches by
+# ref, and per the docs a workflow run "cannot restore caches created for
+# different tag names" — while tags CAN read caches from the default
+# branch. So a release would write a cache scoped to its own tag that no
+# later release could ever read.
+#
+# Measured effect before this existed: a 1268 MB CUDA dependency cache sat
+# on `refs/tags/v0.3.4-alpha`, unreadable by v0.3.5, and every release
+# rebuilt candle-kernels + llama.cpp's CUDA kernels from scratch.
+#
+# This workflow runs the same builds on `main` with the same `shared-key`,
+# so the cache lands on `refs/heads/main` where tag runs can restore it.
+#
+# It is deliberately NOT on every push: the CUDA build is the long pole.
+# It runs when the dependency graph actually changes, weekly to stay ahead
+# of cache eviction (GitHub evicts after 7 days unused), and on demand.
+#
+# Duration, measured 2026-08-31 over the last six runs: 16.1-18.2 min.
+# The figure here used to say "~1h", which was the COLD cost before the
+# kernel cache landed (see the CANDLE_FLASH_ATTN_BUILD_DIR note in
+# .github/actions/gpu-build-env and gotcha #318). It outlived that fix and
+# was then quoted back as a release-time estimate, roughly doubling it.
+# If this run starts taking ~40 min longer again, that is #318 returning:
+# the kernels are recompiling despite a reported cache hit. Read the
+# compile lines, not the restore line.
+#
+# Failure here never blocks a release — a cold release build is exactly
+# the old behaviour.
+####################################################################
+name: Cache warm
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/*/Cargo.toml"
+      # rust-cache hashes this file into EVERY key ("all Cargo.toml/Cargo.lock
+      # files, rust-toolchain files, and .cargo/config.toml files", its README).
+      # Adding the cargo aliases on 2026-10-02 changed every key at once; without
+      # this trigger the warm cache would have kept the old key and the next
+      # release would have built cold — #154's shape, by a different input.
+      - ".cargo/config.toml"
+      - ".github/workflows/cache-warm.yml"
+      - ".github/workflows/release.yml"
+      # The composite action IS the toolchain definition — CUDA, Vulkan, MSVC,
+      # LIB, the generator, the cache key. Changing it changes what this
+      # workflow builds and what the release restores, so it must trigger a
+      # re-warm. Omitting it meant the file that defines everything did not
+      # trigger the workflow that validates it: the commit removing a broken
+      # step ran nothing at all, and the stale cache would have been handed
+      # straight to the next release.
+      - ".github/actions/**"
+      # The vendored crates are `[patch.crates-io]`'d INTO this build — candle,
+      # candle-flash-attn and float8 are all compiled by the CUDA cell. Editing
+      # one invalidates the warm cache's copy, and without this trigger nothing
+      # re-warms it: the next release restores a cache whose candle is stale and
+      # rebuilds candle-core + candle-nn + candle-transformers + swarmllm cold.
+      #
+      # Same failure as `.github/actions/**` above — a file that changes what
+      # this workflow builds not triggering the workflow that builds it. Found
+      # 2026-08-10 the honest way: a commit patching
+      # `vendor/candle/.../quantized/cuda.rs` ran CI (green, `cargo check` only)
+      # and no warm at all.
+      - "vendor/**"
+  schedule:
+    # Weekly, comfortably inside GitHub's 7-day unused-cache eviction.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Never stack hour-long builds; a newer PUSH supersedes an in-flight run.
+  # The weekly schedule never cancels: GitHub starts it 6-8.7 h late (every
+  # Monday 10-05 → 11-09), and on 2026-11-09 it landed 8 min into a version
+  # bump's own warm and cancelled it, so the release waited on a second build
+  # of the same commit (gotcha #1075). A schedule now waits behind a running
+  # warm (`false` leaves it pending; a newer pending run replaces an older
+  # one) and runs after it, mostly from the cache that run saved. Prior art:
+  # GitHub's concurrency docs — `cancel-in-progress` takes an expression,
+  # their example `${{ !contains(github.ref, 'release/') }}`.
+  group: cache-warm-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: ""
+
+jobs:
+  warm:
+    name: Warm ${{ matrix.name }}
+    # Per-entry, mirroring release.yml. The runner image is part of the cache
+    # key, so warming on a different image than the release builds on produces
+    # a cache the release can never restore — and the CUDA repo we install from
+    # is `ubuntu2204`, whose nsight-systems dependency (libtinfo5) is not
+    # installable on 24.04 at all.
+    runs-on: ${{ matrix.runner }}
+    # Raised from 120 when flash-attention-2 entered the `cuda` and
+    # `windows-gpu` features, because candle-flash-attn's build script asked for
+    # only HALF the runner's threads — "Using 2 threads" on a 4-vCPU runner.
+    #
+    # THAT IS NO LONGER TRUE, and the reason is worth recording: this comment
+    # said the 50% split was "not passable through its API", which is correct
+    # about the Rust API and wrong about the crate. `cudaforge` reads
+    # `CUDAFORGE_THREADS` (and `RAYON_NUM_THREADS`) ahead of its own percentage,
+    # so the whole runner is usable without touching the vendored build script;
+    # the shared gpu-build-env action now sets it. Cold kernel builds should be
+    # roughly half the figures below. The generous timeout stays anyway, for the
+    # asymmetry argued at the end of this comment.
+    #
+    # MEASURED on the first cold run after the change (run 31150878312,
+    # 2026-08-07), both cells compiling all 19 kernels from scratch:
+    #   Linux x86_64 CUDA   76 min
+    #   Windows x86_64 GPU  66 min
+    #
+    # So 120 would in fact still have been enough for the SHIPPED kernel set —
+    # the pre-push estimate of ~2.5 h was extrapolated from the full 37-kernel
+    # matrix and is wrong for the 19 we vendor (see vendor/candle-flash-attn).
+    # The headroom is kept deliberately anyway, because the cost of being wrong
+    # is asymmetric: a too-low timeout saves NO cache, so every later release
+    # rebuilds cold and still succeeds — slower by an hour, with nothing failing
+    # to draw attention to it. Cheap insurance against a silent regression, not
+    # a prediction that the job needs 5.5 hours.
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The long pole, and the whole reason this workflow exists.
+          - name: Linux x86_64 CUDA
+            rustflags: "-C target-cpu=x86-64-v3"
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            features: "--features cuda"
+            cuda_linux: true
+          # Cheap by comparison, but the same ref-scoping problem applies.
+          # Must mirror release.yml's ubuntu-22.04 pin: the runner image is part
+          # of the rust-cache key, so warming on 24.04 would build a cache the
+          # 22.04 release build can never restore (and 22.04 is what makes the
+          # CPU binary run on Debian 12 — see the release.yml comment).
+          - name: Linux x86_64
+            rustflags: "-C target-cpu=x86-64-v3"
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            features: ""
+            cuda_linux: false
+          # Windows GPU — the SECOND long pole. Before this cell existed, the
+          # Windows-GPU release rebuilt llama.cpp's Vulkan backend AND
+          # candle-kernels' CUDA PTX cold every single release (~30 min), while
+          # the Linux CUDA build already restored a warm cache from this
+          # workflow. This cell warms the identical `shared-key` the release
+          # restores. Every setup step + build env below mirrors release.yml's
+          # Windows-GPU cell byte-for-byte, or the key diverges and the release
+          # gets no hit. Runner image (windows-2022) is part of the key too.
+          - name: Windows x86_64 GPU
+            rustflags: "-C target-cpu=x86-64-v3"
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            features: "--features windows-gpu"
+            cuda_linux: false
+            cuda_windows: true
+            vulkan: true
+          # Intel Macs (#557). Warmed for two reasons: the Intel image's few cores
+          # would otherwise build every release cold, behind the CUDA cell; and a
+          # push that touches release.yml builds it HERE first, so a change that
+          # breaks the Intel Mac build is seen on main, not on a release tag.
+          - name: macOS x86_64
+            rustflags: "-C target-cpu=x86-64-v3"
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            features: ""
+            cuda_linux: false
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: GPU build environment (toolchain + cache — single definition)
+        uses: ./.github/actions/gpu-build-env
+        with:
+          target: ${{ matrix.target }}
+          features: ${{ matrix.features }}
+          cuda-linux: ${{ matrix.cuda_linux || false }}
+          cuda-windows: ${{ matrix.cuda_windows || false }}
+          vulkan: ${{ matrix.vulkan || false }}
+      - name: Build (populates the dependency cache)
+        run: cargo build --locked --release ${{ matrix.features }}
+        env:
+          # MUST match release.yml's build env exactly (compute cap AND arch
+          # list), or the warmed cache has a different key than the release
+          # build restores. See release.yml for the rationale behind 80 + list.
+          # CUDA_COMPUTE_CAP applies to BOTH CUDA builds (candle floor); the
+          # CMAKE arch list is llama.cpp-CUDA (Linux `cuda` only — Windows GPU
+          # uses the Vulkan backend, so it stays empty there).
+          CUDA_COMPUTE_CAP: ${{ (matrix.cuda_linux || matrix.cuda_windows) && '80' || '' }}
+          CMAKE_CUDA_ARCHITECTURES: ${{ matrix.cuda_linux && '61-real;75-real;80-real;86-real;89-real;90-real;120-real;120-virtual' || '' }}
+          # Machine code for RTX 50-series cards (12.0) in the vendored MoE and
+          # flash-attention libraries, beside the 80 floor's code and PTX (#326):
+          # with PTX alone such a card's driver compiled them for ~2 min before
+          # the first reply. Not MMQ (candle-kernels/build.rs says why). Linux
+          # only — the Windows and Docker builds use CUDA 12.4, which does not
+          # know sm_120. Must match the other workflow and the check step below
+          # (guard `extra_machine_code_is_built_the_same_way_everywhere`).
+          # Changing the list: bump `flash-attn-kernels-vN` in gpu-build-env.
+          SWARMLLM_CUDA_MACHINE_CODE_ALSO: ${{ matrix.cuda_linux && '120' || '' }}
+          # Must equal the release matrix's rustflags for the SAME cell.
+          # RUSTFLAGS is part of both the rust-cache key (Swatinem hashes RUST*)
+          # and cargo's own fingerprint, so warming with a different value
+          # produces a cache the release can never restore AND a rebuild cargo
+          # would redo anyway. Adding `-C target-cpu=x86-64-v3` to release.yml
+          # in v0.3.79 without mirroring it here took the CUDA release build
+          # from 12 minutes to 78.
+          RUSTFLAGS: ${{ matrix.rustflags || '' }}
+      - name: The kernel libraries carry RTX 50-series machine code (#326)
+        if: matrix.cuda_linux
+        run: bash examples/check_card_machine_code.sh
+        env:
+          CUDA_COMPUTE_CAP: ${{ (matrix.cuda_linux || matrix.cuda_windows) && '80' || '' }}
+          SWARMLLM_CUDA_MACHINE_CODE_ALSO: ${{ matrix.cuda_linux && '120' || '' }}
+      # release.yml's Mac start check, minus its version match (`main` names no
+      # version): the file is for the processor its asset says, and it starts.
+      # Also says, ahead of any release, whether this runner has AVX2 at all.
+      - name: The Mac binary starts on its own runner (#557)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN=target/release/swarmllm
+          echo "runner: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), $(uname -m)"
+          file "$BIN"
+          case "${{ matrix.target }}" in
+            x86_64-*) want_arch=x86_64 ;;
+            aarch64-*) want_arch=arm64 ;;
+            *) echo "::error::no Mach-O architecture known for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          lipo -archs "$BIN" | grep -qx "$want_arch" \
+            || { echo "::error::$BIN is $(lipo -archs "$BIN"), but this cell is ${{ matrix.target }}"; exit 1; }
+          if [ "$want_arch" = x86_64 ] && ! sysctl -n machdep.cpu.leaf7_features 2>/dev/null | grep -qw AVX2; then
+            echo "::warning::this runner has no AVX2, so the x86-64-v3 build was checked but not started"
+            exit 0
+          fi
+          "$BIN" --version

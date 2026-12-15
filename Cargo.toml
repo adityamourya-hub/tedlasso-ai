@@ -1,0 +1,609 @@
+[workspace]
+resolver = "2"
+members = [".", "crates/swarmllm-frontend", "crates/swarmllm-types"]
+exclude = [
+    "vendor/candle-flash-attn",
+    "vendor/candle-paged-attention",
+    "vendor/libp2p-gossipsub",
+    "vendor/libp2p-quic",
+    "vendor/libp2p-request-response",
+    "vendor/libp2p-upnp",
+    "vendor/quinn-proto",
+    "vendor/rayon-core",
+    "vendor/candle",
+]
+# vendor/libp2p-gossipsub is back (2026-11-05) for a different patch — see
+# `[patch.crates-io]`. The CVE-2026-33040 + CVE-2026-34219 backport it once
+# carried is upstream since 0.49.4.
+
+[package]
+name = "swarmllm"
+version = "0.3.346-alpha"
+edition = "2021"
+default-run = "swarmllm"
+description = "Decentralized peer-to-peer LLM inference network"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/enapt/SwarmLLM"
+keywords = ["llm", "p2p", "inference", "distributed", "decentralized"]
+categories = ["network-programming", "command-line-utilities"]
+rust-version = "1.90"
+
+[[bin]]
+name = "swarmllm"
+path = "src/main.rs"
+
+# Windows launcher: detects GPU at runtime and execs swarmllm-gpu.exe or swarmllm-cpu.exe.
+# Built separately and renamed to swarmllm.exe in the Windows installer.
+[[bin]]
+name = "swarmllm-launcher"
+path = "src/bin/launcher.rs"
+
+[dependencies]
+# Global allocator for every binary built from this crate (daemon, model worker,
+# examples, tests). candle allocates per op on the CPU path; glibc malloc was a
+# measurable slice of a decode step (see CHANGELOG v0.3.112).
+mimalloc = { version = "0.1", default-features = false }
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# P2P Networking
+libp2p = { version = "0.56", features = [
+    "tokio",
+    # `metrics` is what counts the bytes on the wire. Without it nothing in
+    # this process can say how much traffic it is generating — the only way to
+    # find out was to stop the daemon and diff the interface counters, which is
+    # what a user reported having to do (2026-09-11 suggestion).
+    "metrics",
+    "quic",
+    "kad",
+    "gossipsub",
+    "request-response",
+    "identify",
+    "autonat",
+    "dcutr",
+    # NOT "upnp": the facade's is libp2p-upnp 0.5.0 — see the direct dependency below.
+    "relay",
+    "noise",
+    "dns",
+    "tcp",
+    "yamux",
+    "macros",
+    "serde",
+    "mdns",
+] }
+libp2p-stream = "0.4.0-alpha"
+# Direct, only to switch ON `libp2p-gossipsub/metrics` — the `metrics` feature of
+# the `libp2p` facade does NOT enable it, and without it gossipsub keeps its
+# per-topic byte counters to itself. Those counters are the only place the
+# announcement half of this node's traffic can be measured rather than inferred
+# by elimination, which is what two field reports had to do (2026-09-11,
+# 2026-09-20). ⚠ The version must track whatever `libp2p` pins, or cargo builds
+# TWO copies and the counters we read are not the ones the swarm writes — a
+# silent zero. `the_gossip_counters_come_from_the_same_crate_libp2p_uses` pins it.
+libp2p-gossipsub = { version = "0.49", features = ["metrics"] }
+# Direct, and NOT through the facade's `upnp` feature (which pins 0.5.0): 0.5.0
+# re-asks the router for a mapping it has refused the moment the refusal comes
+# back, for ever — a node whose port another device holds (a second node behind
+# the same router, or a Docker bridge address the router will not map) sent
+# AddPortMapping requests back to back for its whole life, and said nothing at
+# the default log level. 0.6.0 backs off (30 s doubling, five tries, then a
+# warning; libp2p PR 6128) and builds on the same libp2p-swarm 0.47 / core 0.43
+# as libp2p 0.56. `upnp_is_the_release_that_backs_off` pins it. Patched to
+# vendor/libp2p-upnp (see [patch.crates-io]) for the router it can reach.
+libp2p-upnp = { version = "0.6", features = ["tokio"] }
+# The registry libp2p's bandwidth counters are registered into. Pinned to the
+# version libp2p itself depends on — two copies would give us a registry libp2p
+# cannot write to, and the failure would be a silent zero.
+prometheus-client = "0.23"
+
+# HTTP server
+socket2 = "0.5"
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors", "timeout"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+# `preserve_order`: a JSON object keeps the order its author wrote it in. Without
+# it every map is a `BTreeMap` and comes out ALPHABETISED — which reached the
+# model: a tool schema written `{"type", "function": {"name", "description",
+# "parameters"}}` was rendered `{"function": {"description", "name",
+# "parameters"}, "type"}`, on every tool-carrying request to every model.
+# `transformers`, vLLM (Python dicts) and llama.cpp (minja's
+# `nlohmann::ordered_json`) all hand the model the author's order, and the model
+# was trained and validated against it. Schema formatting is not cosmetic to a
+# small model — changing only the SEPARATORS moved Qwen2.5-Coder-7B's tool call
+# from `<tools>` to `<xml>` at temperature 0 (docs/FUTURE_WORK.md item 46). The
+# same feature on `minijinja` below keeps the order through the render.
+serde_json = { version = "1", features = ["preserve_order"] }
+# Chat-template rendering. A model's template is a Jinja program, and this is
+# the same engine HuggingFace's own Rust inference server (TGI) and SGLang use
+# for the job, with the `pycompat` shim that gives templates the Python string
+# methods they rely on (`split`, `lstrip`, `startswith`).
+#
+# It replaces ~1000 lines of hand-rolled subset. That subset did not fail on a
+# template past its edge, it HALF-rendered — emitting a well-formed prompt with
+# every user message dropped — and shipping that cost a release. Growing it
+# construct by construct was reimplementing, less well, what this crate already
+# does: see docs/invariants/api-surfaces.md.
+# `json` is what provides the `tojson` filter. Every real chat template that
+# renders tools uses it — Qwen3, Llama 3.1 and the Qwen3 GGUF-shipped variant
+# all do — and without the feature the filter is unknown, which fails the WHOLE
+# render rather than that one expression, so the model silently gets a fallback
+# template instead.
+# `preserve_order` for the same reason as `serde_json`'s above: without it the
+# template engine's own map is a `BTreeMap`, so a schema that arrived in the
+# author's order would be alphabetised again on its way through `tojson`.
+# `macros` and `adjacent_loop_items` are Jinja itself — `{% macro %}` and
+# `loop.previtem` — which jinja2 and minijinja's own defaults both have. Without
+# `macros`, Qwen 3.5's template (it opens with `{% macro render_content %}`)
+# failed to PARSE, the same whole-template failure as a missing `tojson`, and
+# every request fell back to ChatML — which drops the empty `<think></think>`
+# its generation prompt ends with, so Qwen3.5-4B reasoned at length where its
+# publisher's template asks it to answer (2026-10-06, gotcha #798).
+# `multi_template` only because minijinja 2.24's `fuel` accounting names an
+# instruction that exists under it whenever `macros` is on (`vm/fuel.rs`
+# `LoadBlocks`) — it does not compile without. No loader is set, so an
+# `{% include %}` or `{% extends %}` in a template still has nothing to load.
+minijinja = { version = "2.24", default-features = false, features = ["builtins", "serde", "loop_controls", "fuel", "json", "preserve_order", "macros", "adjacent_loop_items", "multi_template"] }
+minijinja-contrib = { version = "2.24", default-features = false, features = ["pycompat"] }
+# A reply held to the JSON its caller asked for (#336, `inference::reply_grammar`):
+# the engine behind vLLM's `guidance` backend and llama.cpp's `%llguidance`.
+# No default features: not `rayon` (a mask is tens of microseconds on one
+# thread, and our pools are our own), not `lark` (no grammar language is
+# taken from a caller yet), not `referencing` — so a schema's `$ref` reaches
+# only inside the schema itself (`#/...`) and the engine never fetches one.
+# `ahash` is the engine's own hashing, nothing more.
+llguidance = { version = "1.9.1", default-features = false, features = ["ahash"] }
+toml = "1"
+safetensors = "0.7"
+
+# Cryptography
+ed25519-dalek = { version = "2", features = ["serde", "rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+curve25519-dalek = "4"
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+hkdf = "0.12"
+blake3 = "1"
+# Verify-only half of minisign (audit item C1). Zero-dependency, and its
+# streaming verifier never holds the artifact in memory — the CUDA asset is
+# ~1 GB. Signing is done offline with `rsign2`/`minisign`; nothing in this
+# binary can sign, by design.
+minisign-verify = "0.2"
+zeroize = { version = "1", features = ["derive"] }
+rand = "0.8"
+
+# LLM inference
+# Pinned EXACTLY: 0.1.158 — a patch release — moved tokenisation onto
+# `LlamaModel::vocab()` (`str_to_token`, `token_eos`, `token_to_piece` and
+# `AddBos` gone from the model), which the llama-gated executor and the
+# speculative path call twelve times; Dependabot's grouped bump failed the
+# llama compile-check (PR #34, 2026-10-08). Moving means a new llama.cpp under
+# every CUDA build too, so it is a deliberate task (FUTURE_WORK #241), not a
+# weekly bump — `.github/dependabot.yml` ignores this crate like candle.
+llama-cpp-2 = { version = "=0.1.157", optional = true }
+
+# CUDA runtime dynamic loading — cudarc dlopens the CUDA redist DLLs (cudart,
+# cublas, cublasLt, curand, nvrtc + builtins) at runtime rather than linking
+# them at build time. Used by both Linux CUDA and Windows GPU builds.
+#
+# Users need:
+#  - NVIDIA display driver (provides libcuda.so / nvcuda.dll — always present
+#    on a system with an NVIDIA GPU).
+#  - CUDA redist DLLs on the library search path. On Windows we bundle them
+#    next to swarmllm-gpu.exe in the installer (onnxruntime/pytorch pattern).
+#    On Linux, CUDA Toolkit or the redist tarball provides them.
+#
+# Why not `static-linking`? Shrinks the binary by ~150 MB but requires the
+# CUDA static libs at build time (many CI images ship only the shared libs).
+# Why not `dynamic-linking`? Requires import libs (*.lib / *.so) at link time
+# AND the matching DLLs at runtime — worst of both worlds for distribution.
+cudarc = { version = "0.19", features = ["dynamic-loading"], optional = true }
+# NVIDIA's management library (`libnvidia-ml.so.1` / `nvml.dll`), loaded at
+# runtime by `model::auto_manage::nvml` — a computer without it reads as having
+# no card (#490). Every build: a processor build still names the card it sees.
+libloading = "0.8"
+
+# Split inference (candle-based, layer-range execution)
+candle-core = { version = "0.10", default-features = false }
+candle-nn = { version = "0.10", default-features = false }
+candle-transformers = { version = "0.10", default-features = false }
+# The fused attention softmax (`inference::attn_softmax`) parallelises over
+# score rows on the SAME global pool candle's own CPU kernels use, so the
+# worker's `RAYON_NUM_THREADS` still governs the whole forward pass.
+rayon = "1"
+# Vendored: two patches, both annotated in the files themselves.
+#   1. Links the CUDA runtime STATICALLY. Upstream's `dylib=cudart` puts a hard
+#      libcudart dependency on the binary, which is exactly what the
+#      `dynamic-loading` choice above exists to avoid — a release binary must
+#      need only the NVIDIA display driver.
+#   2. Drops the 18 bf16 kernels. `run_attention` casts to f16 before every
+#      call, so they had no reachable caller and were half the kernel compile.
+candle-flash-attn = { path = "vendor/candle-flash-attn", optional = true }
+
+# Database
+redb = "4"
+
+# Concurrent state
+dashmap = "6"
+# Physical (not logical) core count. Already in the tree transitively; the
+# distinction matters because exceeding physical cores makes quantised
+# inference SLOWER — see `ResourceConfig::inference_cpu_threads`.
+num_cpus = "1"
+parking_lot = "0.12"
+async-trait = "0.1"
+# Lock-free atomic Arc swaps — used for hot-path read-mostly snapshots
+# like `peer_balances` where every inbound CreditGossip rebuilds the
+# snapshot and every inference credit-gate check reads it.
+arc-swap = "1.7"
+
+# Cross-platform local IPC (Unix sockets / Windows named pipes)
+# Used by the daemon ↔ model-worker subprocess IPC layer.
+interprocess = { version = "2.4", features = ["tokio"] }
+
+# Utilities
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+anyhow = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio-stream = "0.1"
+futures = "0.3"
+hex = "0.4"
+base64 = "0.22"
+dirs = "6"
+bytes = "1"
+async-stream = "0.3"
+# include_dir moved to swarmllm-frontend crate
+sysinfo = "0.38"
+half = "2"
+fancy-regex = "0.17"
+encoding_rs = { version = "0.8", optional = true }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+
+# Core types
+swarmllm-types = { path = "crates/swarmllm-types" }
+
+# Frontend assets
+swarmllm-frontend = { path = "crates/swarmllm-frontend", default-features = false }
+
+# Memory-mapped I/O for fast model loading
+memmap2 = "0.9"
+
+# Compression. 0.14.3+ for RUSTSEC-2026-0391/0398/0403/0410 (zstd-safe 8.2, zstd-sys 2.1.2);
+# 0.14 only adds API over 0.13 for what this crate calls (bulk, encode_all/decode_all, Decoder).
+zstd = "0.14.3"
+
+# Image processing (for VLM vision encoder)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# libc for umask (Unix-only — used to atomically chmod IPC sockets at bind time
+# to close the TOCTOU window between bind and explicit set_permissions).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Windows: start an update's replacement process WITHOUT our inheritable handles
+# (update_restart::spawn_without_inherited_handles). std's Command passes every
+# inheritable handle, and on Windows that included the old version's QUIC socket,
+# so the replacement held the port it then could not bind (#769). The version
+# already in the tree via tokio/mio; only the features are ours.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Threading"] }
+
+[features]
+default = ["swarmllm-frontend/embedded"]
+dev = ["swarmllm-frontend/dev"]
+
+# --- Core inference backends ---
+llama = ["llama-cpp-2", "encoding_rs"]
+# candle-cuda enables candle's CUDA code paths AND activates our top-level
+# cudarc dep with dynamic-loading. The [patch.crates-io] pin of candle-core
+# removes its upstream-hardcoded `cudarc/dynamic-linking` activation; our
+# dep then picks the linking mode (dynamic-loading). float8 0.7.0+ no
+# longer imports cudarc at all, so no patch needed on that side.
+candle-cuda = [
+    "candle-core/cuda",
+    "candle-nn/cuda",
+    "candle-transformers/cuda",
+    "dep:cudarc",
+]
+flash-attn = ["candle-cuda", "dep:candle-flash-attn"]
+
+# Linux/macOS: full CUDA (llama.cpp CUDA + candle CUDA + flash-attention-2).
+#
+# flash-attn was dropped from this list in 2026-04 for two reasons, BOTH of
+# which have since expired:
+#
+#   * "it adds ~60 min to CI and pushed Linux CUDA past 3h" — fixed three
+#     months later by `cache-warm.yml`, not by dropping the feature, so it is
+#     a one-time cost per cache key rather than a per-release one.
+#
+#     The sentence that used to sit here — "the kernels land in `target/`,
+#     which rust-cache caches" — was FALSE, and believing it is what hid the
+#     cost for months. rust-cache deletes `target/` artifacts belonging to any
+#     package whose manifest is inside the repo, and candle-flash-attn is
+#     vendored, so the kernels were rebuilt on every release despite a cache
+#     that reported a full hit (~39 min Windows, ~27 min Linux; gotcha #318).
+#     They now live outside `target/` in `.flash-attn-build` with a cache of
+#     their own — see .github/actions/gpu-build-env.
+#   * "mostly an A100/H100 win" — backwards. FlashAttention's advantage comes
+#     from not round-tripping the attention matrix through HBM, so the SLOWER
+#     the memory the bigger the win; consumer Ampere benefits more than a
+#     data-centre card, not less.
+#
+# The real cost is the one this re-enable is paying deliberately: every
+# candle-flash-attn kernel is `_sm80`, so the CUDA builds now target compute
+# capability 8.0 (Ampere) and pre-Ampere NVIDIA cards — GTX 16-series and
+# RTX 20-series — no longer get the candle GPU path. They fall back to CPU
+# with an explicit message rather than a CUDA error; see
+# `daemon::gpu_support::compute_cap_supported`.
+cuda = ["llama", "llama-cpp-2/cuda", "candle-cuda", "flash-attn"]
+
+# llama.cpp with Vulkan backend — works on NVIDIA, AMD, and Intel GPUs without CUDA install.
+# Runtime requirement: vulkan-1.dll (bundled with standard GPU drivers — no user action needed).
+# Build requirement: VULKAN_SDK env var pointing to installed Vulkan SDK.
+llama-vulkan = ["llama", "llama-cpp-2/vulkan"]
+
+# Windows GPU: llama.cpp via Vulkan (all GPU vendors, local inference) +
+# candle via CUDA dynamic-loading (NVIDIA split/distributed inference).
+# Installer bundles NVIDIA redist DLLs next to swarmllm-gpu.exe so end users
+# need only the GeForce driver installed (no CUDA Toolkit).
+#
+# flash-attn is included here for the same reason as `cuda` above, and it is
+# only the candle half that it affects: local inference on this build goes
+# through llama.cpp/Vulkan, which is unchanged and still runs on every GPU
+# vendor including pre-Ampere NVIDIA. What a Turing owner loses on Windows is
+# the candle split/distributed path, not the ability to run a model locally.
+windows-gpu = ["llama-vulkan", "candle-cuda", "flash-attn"]
+
+# Future — wgpu/WebGPU backend for candle (cross-platform GPU for split/distributed inference).
+# Would enable NVIDIA, AMD, and Intel GPU acceleration for distributed inference on all platforms
+# using Vulkan, DX12, or Metal under the hood. Tracked upstream in huggingface/candle.
+# Uncomment when candle gains a stable wgpu backend:
+# candle-wgpu = ["candle-core/wgpu", "candle-nn/wgpu", "candle-transformers/wgpu"]
+# windows-gpu-full = ["llama-vulkan", "candle-wgpu"]
+
+# --- Optional provider integrations ---
+# Claude Subscription: proxy Claude model requests through a locally-authenticated `claude` CLI
+# subprocess (Pro/Max/Team/Enterprise subscription). Isolated for easy removal.
+claude-subscription = []
+
+
+[dev-dependencies]
+# Signing half of minisign, for `examples/sign_release.rs` ONLY - the release
+# gate's offline signer. Deliberately a DEV dependency: nothing shipped can
+# sign, and the daemon carries only `minisign-verify`.
+#
+# It exists so the key is unlocked ONCE per release instead of once per asset.
+# The `rsign` CLI reads its password straight from /dev/tty through rpassword,
+# with no env var and no stdin path (a piped password dies `os error 6`), so
+# seven assets meant seven prompts at the gate.
+#
+# The example is deliberately NOT declared as `[[example]]`: auto-discovery
+# finds nothing when `examples/` is absent, which is the Docker build context,
+# whereas a declared entry without an explicit `path` fails to parse the whole
+# manifest there (gotcha #268).
+minisign = "0.9"
+# Reads the signing password from the terminal for the example above.
+# `minisign`'s own `helpers::get_password` is behind a private module.
+rpassword = "7"
+
+tempfile = "3"
+# `test-util` (not part of tokio's `full`) gives tests a paused clock, so a
+# deferred action can be asserted without sleeping for its real delay.
+tokio = { version = "1", features = ["test-util"] }
+
+# Prices the CUDA attention path's per-token reshape/cast. Needs the GPU
+# feature to compile at all, so it must be gated — `cargo clippy --all-targets`
+# (which CI runs without GPU features) would otherwise fail on the unresolved
+# `candle_flash_attn`. Same trap as gotcha #264, caught here by the pre-push
+# hook rather than by a broken release.
+[[example]]
+name = "gpu_decode_bench"
+# `path` is NOT optional here even though it matches the default location.
+# Without it cargo resolves the example by scanning `examples/`, and FAILS TO
+# PARSE THE MANIFEST when that directory is absent — which is exactly the
+# Dockerfile's build context (it copies src/, crates/, frontend/, config/ and
+# nothing else). Declaring the path defers the existence check to the point of
+# actually building the example, which `cargo build --release` never does.
+# Every `[[example]]` entry here must carry one; pinned by
+# `every_declared_example_has_an_explicit_path`.
+path = "examples/gpu_decode_bench.rs"
+required-features = ["flash-attn"]
+
+# The vendored flash kernel against an f32 reference at every head width and
+# query shape production sends — CI has no card to run it on numbers.
+[[example]]
+name = "flash_reference_check"
+path = "examples/flash_reference_check.rs"
+required-features = ["flash-attn"]
+
+# Needs a card at RUN time and CUDA to compile, like the one above.
+[[example]]
+name = "qmatvec_card_bench"
+path = "examples/qmatvec_card_bench.rs"
+required-features = ["candle-cuda"]
+
+# A small model's products, each timed inside one CUDA graph (#309).
+[[example]]
+name = "qmatvec_graph_bench"
+path = "examples/qmatvec_graph_bench.rs"
+required-features = ["candle-cuda"]
+
+# Two candle devices on one card from two threads: do they overlap (#462)?
+[[example]]
+name = "two_device_overlap_bench"
+path = "examples/two_device_overlap_bench.rs"
+required-features = ["candle-cuda"]
+
+[[test]]
+name = "integration"
+path = "tests/integration/api_test.rs"
+
+[[test]]
+name = "integration_phase10_11"
+path = "tests/integration/main.rs"
+
+[[test]]
+name = "yamux_substream"
+path = "tests/integration/test_yamux_substream.rs"
+
+[[example]]
+name = "swarm_spec_bench"
+path = "examples/swarm_spec_bench.rs"
+
+[patch.crates-io]
+libp2p-request-response = { path = "vendor/libp2p-request-response" }
+# libp2p-gossipsub 0.49.5 with TWO changes. (1) Our subscriptions are told again to a
+# peer that connects beside an old connection, and again when a connection
+# closes beside a live one (src/behaviour.rs `send_our_subscriptions`). Upstream
+# tells only a peer's first connection, so a computer that restarted before its
+# old connections timed out never heard what its peers subscribe to, dropped
+# their GRAFTs, and its gossip reached none of them (2026-11-05: an updated
+# computer's location and figures stayed at its first second everywhere).
+# go-libp2p-pubsub re-sends its hello packet the same way. Guard:
+# `gossip_runs_on_the_vendored_copy_that_tells_a_reconnected_peer_our_subscriptions`.
+# (2) Upstream's PRUNE fix, rust-libp2p PR #6707 (0.50.1 needs libp2p 0.57):
+# a PRUNE naming a topic never joined records no backoff (RUSTSEC-2026-0534,
+# SECURITY.md; the same guard checks it).
+libp2p-gossipsub = { path = "vendor/libp2p-gossipsub" }
+# libp2p-quic 0.13.1 with ONE addition: `Config::congestion` (src/config.rs), so
+# our QUIC connections run quinn's BBR instead of the Cubic upstream hard-codes
+# — a split's bursts of hidden states never fill Cubic's window, and quinn paces
+# each at window / round trip (+40 ms a hop at 100 ms; `docs/invariants/
+# network.md` § "A burst is paced by the link"). A libp2p needing a newer
+# libp2p-quic would leave this patch unused, and the build then fails:
+# `network::manager` calls `Config::congestion`, which upstream does not have.
+libp2p-quic = { path = "vendor/libp2p-quic" }
+# quinn-proto 0.11.19 (re-vendored 2026-11-13 for RUSTSEC-2026-0523/-0524) with
+# ONE change: the stream assembler
+# (src/connection/assembler.rs) merges each run of contiguous data into one
+# buffer and lets the gaps it keeps grow with the data buffered (1,024 to
+# 8,192) — quinn-rs/quinn PR #2976 for issue #2955, unreleased on 2026-11-11.
+# Without it ONE lost packet early in a burst can leave the data behind it as
+# over 1,024 pieces, and the connection closes "too many gaps in stream buffer":
+# a split's 12.9 MB prompt pass to Australia lost its reply that way
+# (FUTURE_WORK #429). A quinn needing a newer quinn-proto would leave this
+# patch unused with only a warning:
+# `quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream` fails instead.
+quinn-proto = { path = "vendor/quinn-proto" }
+# libp2p-upnp 0.6.0 with three changes. (1) igd-next 0.18 instead of 0.16: 0.16
+# builds a router's control URL as `http://{address}{control_url}`, which breaks
+# on a router that lists the URL absolute (`http://192.168.1.1:5555/ctrl?11`):
+# with UPnP on at the router the node still logged "no IGD gateway found"
+# (2026-10-23, a SKYWORTH fibre box). 0.18 resolves it with `Url::join`.
+# Upstream's 0.7 has it but needs libp2p-swarm 0.48. Guard:
+# `upnp_reaches_a_router_that_lists_an_absolute_control_url` (no igd-next < 0.18
+# in the build — a libp2p needing a newer libp2p-upnp leaves this unused).
+# (2) The external port is CHOSEN (`src/choice.rs`): the router's table is read
+# first and a port another computer holds is never asked for — the same box
+# silently handed 8810/8800 to whichever of two nodes asked last (2026-10-24).
+# Only the address facing the router is mapped. (3) No "mapping should exist"
+# panic (libp2p #6377, an interface flap): replies are checked against the
+# listener's current address. All listed in its CHANGELOG. Tests: the crate's
+# own (CI: vendored.yml).
+libp2p-upnp = { path = "vendor/libp2p-upnp" }
+# rayon-core 1.13.0 with ONE change: an idle worker spins 200 µs before it
+# sleeps (vendor/rayon-core/src/sleep/mod.rs, `spin_budget`), so the small
+# parallel regions of a decoded token stop paying a wake per worker — 8-thread
+# processor decode 172 → 123-127 ms a token, 4-thread 126 → 121-122
+# (FUTURE_WORK #137). `SWARMLLM_RAYON_SPIN_US=0` is upstream. A rayon that
+# needs a newer rayon-core would leave this patch unused WITHOUT an error:
+# `rayon_core_is_the_vendored_copy_that_spins_before_sleeping` fails instead.
+rayon-core = { path = "vendor/rayon-core" }
+# Upstream candle 0.10.1 hardcodes `cudarc/dynamic-linking` in its
+# Cargo.toml, preventing downstream consumers from choosing a different
+# linking mode (e.g. `dynamic-loading` so the binary can ship the NVIDIA
+# redist DLLs next to itself instead of requiring the CUDA Toolkit on
+# end-user machines). This vendored copy removes the hardcode — see
+# vendor/candle/candle-core/Cargo.toml for the annotated
+# `# SwarmLLM patch:` diff. Tracked upstream; will be dropped when
+# candle accepts a gated-feature PR.
+# (float8 0.7.0 dropped the cudarc dep entirely upstream, so the earlier
+# vendor/float8/ patch is obsolete and has been removed.)
+candle-core = { path = "vendor/candle/candle-core" }
+# candle-kernels 0.10.2 with ONE `# SwarmLLM patch:` line: the barrier its GGUF
+# mixture-of-experts prompt kernel (`src/moe/moe_wmma_gguf.cu`) lacks — a race
+# that made a MoE model's replies differ run to run on a card (2026-10-11,
+# FUTURE_WORK #138). Unchanged on candle main that day; dropped when upstream
+# carries it. Guard: `the_vendored_moe_prompt_kernel_keeps_its_barrier`.
+candle-kernels = { path = "vendor/candle/candle-kernels" }
+
+[profile.dev]
+# Faster dev builds: reduce debug info, enable incremental
+debug = 1
+incremental = true
+
+[profile.dev.package."*"]
+# Optimize dependencies even in dev mode (huge perf win for candle/libp2p)
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+strip = true
+# codegen-units = 16 is Rust's default for the release profile. Using 1
+# trades ~10% more compile time for ~2–3% runtime perf via better cross-
+# unit inlining, but on CUDA-enabled CI jobs it serializes LLVM enough
+# to push build over 3h — past the GitHub runner's practical timeout.
+codegen-units = 16
+# LTO disabled: \`thin\` LTO on Linux CUDA pushes the linker over the
+# GitHub runner's 7 GB RAM ceiling during final link
+# (`collect2: fatal error: ld terminated with signal 7 [Bus error]`).
+# Alpha binaries trade ~5% steady-state runtime perf for reliable CI;
+# can revisit for v1.0 with a dedicated release-full profile + larger
+# runner or a staged link strategy.
+lto = false
+
+[profile.test]
+# Faster test compilation
+debug = 1
+incremental = true
+
+[profile.test.package."*"]
+opt-level = 2
+
+# ---- Package Distribution ----
+
+[package.metadata.deb]
+# Free text on purpose: the old address was on a domain that does not exist.
+# Security reports go through GitHub's private reporting (see SECURITY.md).
+maintainer = "SwarmLLM (security reports: https://github.com/enapt/SwarmLLM/security/advisories/new)"
+depends = "$auto, openssl (>= 3.0)"
+section = "net"
+priority = "optional"
+extended-description = """SwarmLLM is a single binary that functions as a peer-to-peer node \
+in a decentralized LLM inference network. Each node participates in a P2P network, \
+runs an HTTP server (OpenAI-compatible API + admin dashboard), and manages local \
+resources (GPU/CPU compute, storage, bandwidth)."""
+assets = [
+    ["target/release/swarmllm", "usr/bin/", "755"],
+    ["config/default.toml", "etc/swarmllm/default.toml", "644"],
+    ["packaging/swarmllm.service", "usr/lib/systemd/system/swarmllm.service", "644"],
+]
+conf-files = ["/etc/swarmllm/default.toml"]
+maintainer-scripts = "packaging/deb/"
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/swarmllm", dest = "/usr/bin/swarmllm", mode = "755" },
+    { source = "config/default.toml", dest = "/etc/swarmllm/default.toml", mode = "644", config = true },
+    { source = "packaging/swarmllm.service", dest = "/usr/lib/systemd/system/swarmllm.service", mode = "644" },
+]
+# The .deb's maintainer scripts, as rpm scriptlets (#163). A value naming no
+# file is packaged AS the script — cargo-generate-rpm falls back to inline text
+# silently — so `every_rpm_scriptlet_names_a_file` checks each path.
+pre_install_script = "packaging/rpm/pre"
+post_install_script = "packaging/rpm/post"
+post_trans_script = "packaging/rpm/posttrans"
+pre_uninstall_script = "packaging/rpm/preun"
+post_uninstall_script = "packaging/rpm/postun"
+
+[package.metadata.generate-rpm.requires]
+# The libraries the binary links (libssl.so.3 / libcrypto.so.3 with their
+# OPENSSL_3.0.0 versions, glibc's symbol versions) are required automatically;
+# naming the `openssl` package asked for the command-line tool, which the node
+# never runs, and failed `rpm -i` on a minimal Fedora (#163). `pre` creates the
+# service's user.
+"/usr/sbin/useradd" = "*"

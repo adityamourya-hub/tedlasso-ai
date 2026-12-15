@@ -1,0 +1,109 @@
+# Rust build artifacts
+/target/
+/target-docker/
+# Vendored crates are standalone workspaces and build into their own target/.
+# The anchored rule above never covered them, so 1.1 GB of debug objects was
+# committed by `git add -A` and shipped in every clone. `**` rather than `*`
+# because a nested workspace member excluded from its parent builds one level
+# deeper, which a single-level rule would miss the same way.
+vendor/**/target/
+# A standalone probe under examples/ (quic_pacing_probe) builds the same way.
+examples/**/target/
+examples/**/Cargo.lock
+**/*.rs.bk
+*.orig
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+
+# SwarmLLM runtime data
+/.swarmllm/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Release signing (audit item C1). The SECRET key must never reach this repo —
+# `*.key` above already covers the filename `examples/sign_release.sh`
+# recommends, and these are the other spellings the minisign docs use.
+# `release_pubkey.txt` is deliberately NOT ignored: the public half is compiled
+# into every binary and has to be in version control.
+release_seckey*
+minisign.key
+*.minisig
+
+# Claude Code — commit team config, ignore personal/local
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/logs/
+.claude/agent-memory-local/
+.claude/scheduled_tasks.lock
+CLAUDE.md
+
+# Peon notification sounds (dev environment)
+.peon-*
+peon-ping-sound.wav
+
+# Internal docs (not for public repo)
+SwarmLLM_Technical_Specification.docx
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+.pytest_cache/
+
+# Node.js
+node_modules/
+js/dist/
+
+# Test artifacts
+tests/fixtures/tiny_model/*.bin
+
+# Build logs
+/tmp/swarmllm-*.log
+
+# Package artifacts
+*.deb
+*.rpm
+*.dmg
+*.tar.gz
+*.zip
+
+# Screenshots
+node_a_*.png
+*.log
+.claude/worktrees/
+
+# Working-tree screenshots — review artefacts, not repo content
+.claude/screenshots/
+
+# Inbound user bug reports / private correspondence. These name real people
+# and are working input, not repo content — keep them local.
+user_bug_report_*.txt
+
+# Scratch drop-zone for working files (tester reports, notes) shared with the
+# assistant but never repo content — keep the whole folder local.
+untracked_docs/
+
+# Out-of-tree target dir for portable (docker/glibc-compat) builds
+/target-deb/
+
+# CI: CUTLASS kernel objects, kept out of target/ so they survive between
+# runs (see .github/actions/gpu-build-env). Local GPU builds create it too.
+.flash-attn-build/

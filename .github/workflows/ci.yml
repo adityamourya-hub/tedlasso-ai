@@ -1,0 +1,592 @@
+name: CI
+
+on:
+  # Run on every PR AND on every direct push to main, so the trunk is
+  # always continuously validated. Local pre-push hooks (cargo fmt +
+  # cargo clippy) catch obvious issues before the push, but tests,
+  # macOS jobs, the audit job, and the GPU feature-check only run
+  # here. Branch protection (configured via gh API, not in this file)
+  # makes the same status checks required before a PR can be merged.
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A PR's older run is worthless once the PR is pushed again; a `main` run is
+  # not. Cancelling there left 7 of 12 recent main commits with no result, and a
+  # release chain waiting on CI for the SHA it means to tag stopped whenever a
+  # later push cancelled that run. Not cancelling was not enough: a group keeps
+  # ONE pending run and a newer push replaces it, so two pushes inside one run's
+  # length still left the middle commit with no result (d1717482 and c236d4ef,
+  # 2026-10-02). Outside a PR each commit is now its own group. (`queue: max`
+  # would keep them queued instead, but it cannot be combined with the PR's
+  # `cancel-in-progress: true`.)
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# SEC: explicit least-privilege. Without this, every workflow job inherits
+# the default GITHUB_TOKEN scope which on push to a repo with permissive
+# defaults includes `contents: write` plus several others. None of CI's
+# jobs (fmt / audit / clippy / test / build / feature-check) write to the
+# repo or publish artifacts; `release.yml` and `book.yml` declare their
+# own scoped permissions.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Override `.cargo/config.toml`'s `target-cpu=native` — CI builds must be
+  # portable and survive deps like `ring` 0.17.14 whose static feature
+  # asserts trip when native CPU flags leak in on aarch64-apple-darwin.
+  RUSTFLAGS: ""
+  # Opt in to Node.js 24 for JS-based actions ahead of June 2026 deprecation.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  fmt:
+    name: Format
+    # GitHub's default is 360 min — six hours of runner time for one hung job.
+    # These are generous multiples of MEASURED durations (2026-09-11: slowest CI
+    # job 11 min, whole critical path 11 min), so they catch a hang and never a
+    # slow-but-working build.
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  # Lint the workflows themselves. Nothing did, and that is how six of the
+  # eight accumulated no `timeout-minutes` at all (GitHub's default is a
+  # six-hour runner burn per hung job), three ran with no `concurrency` group,
+  # and every `apt-get install` in the repository sat un-retried behind an
+  # `apt-get update` that was retried — the cheap half guarded, the half that
+  # downloads tens of megabytes not.
+  #
+  # `actionlint` also runs `shellcheck` over every `run:` block, which is the
+  # half that matters most here: the retry loops those steps now depend on are
+  # shell, and a shell bug in a retry loop does not fail loudly, it just stops
+  # retrying. `shellcheck` is preinstalled on the ubuntu runner image.
+  #
+  # Pinned by version AND content hash, the same way `book.yml` pins mdbook and
+  # `ci.yml` pins NVIDIA's keyring: a linter runs before anything is verified,
+  # so it is exactly the wrong thing to fetch from a mutable URL.
+  #
+  # actionlint carries GitHub's runner labels as a fixed list, so a new hosted
+  # label fails this job until the pin moves: 1.7.7 rejected `macos-15-intel`
+  # (#557's Intel Mac cell), which 1.7.10 added. Bump to the newest release and
+  # run it locally with shellcheck 0.9.0 (this image's) before pushing.
+  actionlint:
+    name: Workflow lint
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            --retry 3 --retry-delay 5 --retry-connrefused \
+            -o /tmp/actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xz -C "$HOME/.local/bin" -f /tmp/actionlint.tar.gz actionlint
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: actionlint
+        run: |
+          shellcheck --version | head -2
+          actionlint -color .github/workflows/*.yml
+
+  # `cargo audit` against the RustSec advisory DB. Every `--ignore` below is
+  # documented in SECURITY.md § "Known accepted advisories" with the rationale
+  # for each (guard `every_ignored_advisory_is_explained_in_security_md`). Re-evaluate whenever the
+  # transitive dep tree moves (most are blocked on a libp2p bump that
+  # carries fresh hickory / multihash). New advisories on un-ignored
+  # crates fail the job.
+  audit:
+    name: Audit
+    timeout-minutes: 20
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-audit
+          cache-targets: false
+          # Restore anywhere, SAVE only on main: a PR run that changes Cargo.lock
+          # otherwise writes a whole new cache generation (~4 GB) under its own
+          # ref, which nothing else can read, against a 10 GB repo budget.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-audit
+        run: |
+          # Retried: this reaches crates.io and had no retry at all, so a
+          # transient registry failure failed the Audit job outright. The
+          # already-installed case is handled by checking whether the binary
+          # EXISTS rather than by trusting the exit status — `cargo install` of a
+          # crate that is already current does not report success on every
+          # version of cargo.
+          for attempt in 1 2 3; do
+            cargo install cargo-audit --locked && break
+            if command -v cargo-audit >/dev/null 2>&1; then
+              echo "cargo-audit already present; install reported no work to do."
+              break
+            fi
+            if [ "$attempt" = "3" ]; then
+              echo "cargo install cargo-audit failed three times and cargo-audit is not on PATH." >&2
+              exit 1
+            fi
+            echo "cargo install cargo-audit failed (attempt $attempt) — retrying"
+            sleep $((attempt * 10))
+          done
+      - name: Run cargo audit
+        run: |
+          cargo audit \
+            --ignore RUSTSEC-2026-0118 \
+            --ignore RUSTSEC-2026-0119 \
+            --ignore RUSTSEC-2024-0436 \
+            --ignore RUSTSEC-2026-0097 \
+            --ignore RUSTSEC-2026-0543 \
+            --ignore RUSTSEC-2026-0487 \
+            --ignore RUSTSEC-2026-0489 \
+            --ignore RUSTSEC-2026-0490 \
+            --ignore RUSTSEC-2026-0491 \
+            --ignore RUSTSEC-2026-0504 \
+            --ignore RUSTSEC-2026-0505 \
+            --ignore RUSTSEC-2026-0511 \
+            --ignore RUSTSEC-2026-0512 \
+            --ignore RUSTSEC-2026-0514 \
+            --ignore RUSTSEC-2026-0530 \
+            --ignore RUSTSEC-2026-0531 \
+            --ignore RUSTSEC-2026-0532 \
+            --ignore RUSTSEC-2026-0534 \
+            --ignore RUSTSEC-2026-0549 \
+            --ignore RUSTSEC-2026-0550 \
+            --ignore RUSTSEC-2026-0551 \
+            --ignore RUSTSEC-2026-0620
+
+  clippy:
+    name: Clippy (${{ matrix.os }} / ${{ matrix.features }})
+    needs: fmt
+    timeout-minutes: 30
+    # Linux runs on a PINNED image, ubuntu-24.04, while `matrix.os` keeps naming
+    # the job "ubuntu-latest": branch protection requires these 14 check names
+    # exactly, and a renamed job leaves a required check that never reports.
+    # ubuntu-latest becomes Ubuntu 26 from 2026-10-19, under the CUDA repository
+    # and system packages this file installs (FUTURE_WORK #245). Test and Build
+    # below map their runner the same way.
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Lint both default and dev+claude-subscription feature sets on
+        # Linux. macOS only lints the default feature set — the dev/claude
+        # paths are platform-agnostic, so the redundancy across OSes isn't
+        # worth doubling the macOS minute spend.
+        include:
+          - os: ubuntu-latest
+            features: "default"
+            flags: ""
+          - os: ubuntu-latest
+            features: "dev,claude-subscription"
+            flags: "--no-default-features --features dev,claude-subscription"
+          - os: macos-15
+            features: "default"
+            flags: ""
+          # Windows compiles a different crate — anything behind `#[cfg(unix)]`
+          # is absent and anything unix-only that leaked past a gate is a hard
+          # error. Nothing else in CI notices: fmt, clippy and tests all ran
+          # green on Linux while v0.3.43 was being built without Windows
+          # binaries, because a Unix socket type does not exist there. That was
+          # found by the release job, i.e. after the release was public.
+          #
+          # `cache-warm` does build Windows, but only when the dependency graph
+          # changes — which a version bump always does, so it fires at the same
+          # moment as the tag rather than before it. This job closes that gap by
+          # running on every push, on the default feature set (no CUDA, so it is
+          # far short of the GPU warm build). Windows runners bill at 2x
+          # minutes; a platform shipping broken costs more.
+          - os: windows-latest
+            features: "default"
+            flags: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: clippy
+      - name: Refresh package indexes (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-update
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Bump the `vN` suffix whenever an upstream runner-image change
+          # leaves a cached `~/.cargo/bin` incompatible with the new image's
+          # rustup. Symptom is `cargo clippy` failing instantly with
+          # `unexpected argument 'clippy' found` from rustup-init — the
+          # cached cargo proxy is older than the freshly installed rustup.
+          # Observed once on macos-15-arm64 image bump 20260427 → 20260511;
+          # `cache-bin: false` below prevents recurrence, this suffix
+          # invalidates the already-poisoned cache.
+          #
+          # ONE cache per OS: the two Linux cells compile the same dependencies
+          # (`claude-subscription` is an empty feature and `dev` only changes the
+          # workspace frontend crate, which rust-cache never stores), so they
+          # restore the same key and only the default cell saves it. They used to
+          # carry a key each — 2 x ~330 MB of the 10 GB budget for one set of
+          # bytes. (A key must not contain a comma, which is why the feature list
+          # itself is never part of it.)
+          key: clippy-${{ matrix.os }}-v2
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.features == 'default' }}
+          # We don't `cargo install` anything in clippy, so there's nothing
+          # to cache in `~/.cargo/bin`. Disabling stops cached proxies from
+          # ever overwriting a runtime-installed rustup.
+          cache-bin: false
+      - run: cargo clippy --locked ${{ matrix.flags }} --all-targets -- -D warnings
+      # Doc comments name functions, constants and types, and a rename leaves
+      # them pointing at nothing — nothing compiles a comment. rustdoc resolves
+      # every [`link`] and fails on one that no longer exists. First run
+      # (2026-10-02) found 25, two of them describing designs replaced months
+      # earlier (the VRAM budget's fraction-of-total; `fit_context_to_budget`). Private items are documented because this is a binary crate:
+      # its docs are for the people changing it. One cell only — the links do not
+      # depend on the OS — and it reuses the dependency metadata clippy built.
+      - name: Doc comments link to things that exist (rustdoc)
+        if: runner.os == 'Linux' && matrix.features == 'dev,claude-subscription'
+        env:
+          RUSTDOCFLAGS: "-D rustdoc::broken_intra_doc_links -D rustdoc::invalid_html_tags -A rustdoc::private_intra_doc_links"
+        run: cargo doc --locked --no-deps --document-private-items ${{ matrix.flags }} -p swarmllm -p swarmllm-types
+
+  test:
+    name: Test (${{ matrix.os }})
+    needs: fmt
+    timeout-minutes: 45
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Refresh package indexes (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-update
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # See clippy step above for the rationale on -v2 + cache-bin: false.
+          key: test-${{ matrix.os }}-v2
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run unit tests
+        run: cargo test --locked --lib --bins
+      # Linux only. The feature set differs from the run above in a handful of
+      # `cfg(not(feature = "claude-subscription"))` arms and the frontend crate,
+      # none of them platform-specific, and clippy type-checks both sets on
+      # Linux. On macOS this pass was 5 of the 12 minutes that made macOS the
+      # critical path of the whole workflow.
+      - name: Run unit tests (dev,claude-subscription features)
+        if: runner.os == 'Linux'
+        run: cargo test --locked --no-default-features --features dev,claude-subscription --lib --bins
+      # Integration tests use multi-process spawning + named-pipe IPC that
+      # has been validated on Linux + Windows but not exercised on macOS.
+      # Run them only on Linux until we catch the first failure on macOS
+      # and decide whether to fix or skip-list per test.
+      - name: Run integration tests (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo test --locked --test integration -- --test-threads=1
+      - name: Run phase 10/11 integration tests (Linux only)
+        if: runner.os == 'Linux'
+        run: cargo test --locked --test integration_phase10_11 -- --test-threads=1
+      # yamux_substream tests use TCP/QUIC transport only (no named-pipe IPC),
+      # so they're safe to run on macOS — the Linux-only guard was copy-pasted
+      # from the multi-process integration tests above.
+      - name: Run yamux substream tests
+        run: cargo test --locked --test yamux_substream
+
+      # `--lib --bins` above excludes every integration target, and the three
+      # `--test` steps name targets individually — so these two ran NOWHERE in
+      # CI, and the pre-push hook only does fmt + clippy.
+      #
+      # That is the worst possible set to leave unrun: repo_consistency exists
+      # precisely to catch drift no compiler can see, and each of its checks was
+      # written after a real incident — the i18n key parity, the MSRV claim, the
+      # CUDA compute-cap agreeing with the release workflow, and the
+      # `[[example]]` path guard added because v0.3.83 shipped with no container
+      # images at all. A guard nobody runs is not a guard.
+      #
+      # Nearly free: both link the library this job has already built.
+      - name: Run repo-consistency and API-key side-effect tests
+        run: cargo test --locked --test repo_consistency --test api_key_side_effects
+
+      # A workspace member with its own tests, which `--lib --bins` does not
+      # reach. It holds the wire types every node shares, so a break here is a
+      # break in what peers say to each other.
+      - name: Run swarmllm-types tests
+        run: cargo test --locked -p swarmllm-types
+
+  build:
+    name: Build (${{ matrix.os }})
+    # After `fmt`, beside `test` — it consumes nothing `test` produces, and
+    # waiting on it added the whole release build (6.4 min on macOS) to the
+    # end of every run.
+    needs: fmt
+    timeout-minutes: 40
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Refresh package indexes (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-update
+      - name: Install system dependencies (Linux)
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # See clippy step above for the rationale on -v2 + cache-bin: false.
+          key: ${{ matrix.os }}-v2
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --locked --release
+
+  # Compile-check feature paths that aren't covered by the main test/build
+  # matrix. Uses `cargo check` (not test or build). Installs cuda-nvcc only
+  # (no full toolkit) because cudarc 0.19.4's build script invokes
+  # `nvcc --version` even though dynamic-loading dlopens cuda runtime libs
+  # at runtime — without nvcc on PATH, `cargo check` fails with
+  # `failed to run custom build command for cudarc`. cuda-nvcc-12-8 is
+  # ~100 MB; the full toolkit (cuda-toolkit-12-8 used in release.yml) is
+  # ~3 GB, which we don't need for `check`. Catches compile errors in any
+  # `cfg(feature = "candle-cuda")` or `cfg(feature = "windows-gpu")` code
+  # path before a release tag.
+  # Between them, the three cells below compile EVERY `cfg`-gated Rust path the
+  # release builds: `llama` and `llama-vulkan` (via the windows-gpu cell, since
+  # `llama-vulkan = ["llama", ...]`), `candle-cuda`, and `flash-attn`. Keep that
+  # true when adding a feature — a gate no cell compiles is invisible to
+  # `cargo fmt`, `cargo clippy --all-targets`, the test suite and the rest of
+  # CI, which is exactly how the GPU builds broke for five commits on
+  # 2026-08-07 with everything green.
+  feature-check:
+    # NOTE the "(Linux)" — this job runs on ubuntu-latest and only checks that
+    # the feature-gated Rust code COMPILES. It does not build on Windows and
+    # cannot catch anything in the Windows toolchain: MSVC, CUDA-on-Windows,
+    # the Vulkan SDK, or the CMake configure cache. It was previously named
+    # "Feature compile-check (windows-gpu)", which read as Windows coverage —
+    # it was green throughout the v0.3.56-alpha release that shipped with no
+    # Windows GPU binary at all. The real Windows GPU build lives in
+    # cache-warm.yml (on main) and release.yml (on tags); those are the runs
+    # to check before tagging. A job named for a platform it does not run on
+    # is worse than no job, because it is read as coverage.
+    name: Feature compile-check ${{ matrix.features }} (Linux)
+    needs: fmt
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Keep default features (the embedded frontend) and stack the
+          # GPU-backend feature on top — the daemon binary always serves
+          # the frontend, so `--no-default-features` here would just
+          # surface unrelated missing-symbol errors from the dashboard
+          # routes instead of testing the GPU code path.
+          - features: "candle-cuda"
+            flags: "--features candle-cuda"
+          # windows-gpu MINUS flash-attn, deliberately.
+          #
+          # `windows-gpu = ["llama-vulkan", "candle-cuda", "flash-attn"]`, and
+          # a `cargo check` still RUNS build scripts — so checking the real
+          # feature here would compile candle-flash-attn's 19 CUTLASS kernels
+          # on every push. That build asks for half the runner's threads
+          # (`thread_percentage(0.5)`, not overridable), which on a 4-vCPU
+          # runner is ~2.5 h. This job exists to catch cfg and missing-symbol
+          # errors in minutes, not to build kernels.
+          #
+          # These two features are every line of Rust that `windows-gpu`
+          # compiles except the `#[cfg(feature = "flash-attn")]` arm in
+          # `run_attention` — which the cell below now covers.
+          #
+          # This comment used to claim that arm "is compiled by cache-warm.yml
+          # on every push to main". IT IS NOT: cache-warm triggers on
+          # Cargo.lock / Cargo.toml / .github paths, i.e. the dependency graph,
+          # never on source. A source-only change to the arm reached nothing
+          # that compiles it. On 2026-08-07 a removed import broke every GPU
+          # build for five commits with this matrix, clippy on three feature
+          # sets, 1746 unit tests and the whole of CI green; it surfaced only
+          # because one commit happened to touch Cargo.toml. A comment
+          # asserting coverage that does not exist is worse than no comment,
+          # for the same reason a job named for a platform it does not run on
+          # is (see this job's own NOTE above).
+          - features: "windows-gpu-no-flash"
+            flags: "--features llama-vulkan,candle-cuda"
+          # The `#[cfg(feature = "flash-attn")]` arm itself — the one path no
+          # other per-push job compiles.
+          #
+          # `CANDLE_FLASH_ATTN_CHECK_ONLY=1` (a SwarmLLM patch in
+          # vendor/candle-flash-attn/build.rs) skips compiling the 19 CUTLASS
+          # kernels while still emitting the link directives. `cargo check`
+          # never links, so the type-check is complete — and it is the type
+          # check, not the kernels, that was missing. Measured on the test box:
+          # 22 SECONDS with the flag against 14m10s without, and the flag was
+          # verified to turn red when the original defect is re-introduced.
+          #
+          # The kernels themselves are still built by cache-warm.yml and the
+          # release build. This cell deliberately does not attempt them: a
+          # `cargo build` with the flag set fails loudly at link time, so the
+          # flag cannot leak into an artifact.
+          - features: "flash-attn"
+            flags: "--features flash-attn"
+            check_only: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Refresh package indexes
+        uses: ./.github/actions/apt-update
+      - name: Install system dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libssl-dev pkg-config
+      - name: Add NVIDIA's CUDA repository (pinned keyring)
+        run: |
+          # R138 (closes R103 deferral): pin cuda-keyring .deb to a verified
+          # SHA256 so a compromised mirror or in-transit modification can't
+          # land a tampered keyring on the CI builder. Hash captured
+          # 2026-05-18 from the same NVIDIA URL via direct wget. If NVIDIA
+          # publishes a new revision, the workflow fails fast with a hash
+          # mismatch instead of silently installing it.
+          CUDA_KEYRING_SHA256=d93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df
+          # --tries covers a transient failure; the SHA256 check below still decides
+          # whether what arrived is the right bytes.
+          wget -q --tries=3 --waitretry=10 --retry-connrefused \
+            https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          echo "${CUDA_KEYRING_SHA256}  cuda-keyring_1.1-1_all.deb" | sha256sum -c -
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+      # Split from the step above so the refresh that follows adding the
+      # repository gets the same retry as every other one. The keyring must
+      # already be installed when this runs.
+      - name: Refresh package indexes (with CUDA repo)
+        uses: ./.github/actions/apt-update
+      - name: Install cuda-nvcc (build-time only, dynamic-loading dlopens runtime)
+        uses: ./.github/actions/apt-install
+        with:
+          packages: cuda-nvcc-12-8
+      - name: Put cuda-nvcc on PATH
+        run: echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+      # windows-gpu = ["llama-vulkan", "candle-cuda", "flash-attn"]; this
+      # matrix cell checks the first two (see the cell's comment for why
+      # flash-attn is excluded here). The llama-vulkan half builds
+      # llama-cpp-sys-2's CMake project with -DGGML_VULKAN=ON, which needs
+      # Vulkan_LIBRARY, Vulkan_INCLUDE_DIR, and glslc on the builder. Install
+      # only for that cell — the condition must track the cell's `features`
+      # name, or llama-vulkan builds with no SDK and fails on
+      # `find_package(Vulkan)`.
+      #
+      # We use Ubuntu's apt-shipped Vulkan packages instead of
+      # jakoch/install-vulkan-sdk-action because that action's Linux
+      # path is broken in multiple ways (verified against four CI runs
+      # 25854399133/25855430639/25856091708/25857316131):
+      #   1. cache: true restores a stale vulkan-sdk-* version
+      #      regardless of the vulkan_version input;
+      #   2. stripdown: true removes libvulkan.so → CMake can't find
+      #      Vulkan_LIBRARY;
+      #   3. stripdown: false + cache: false still doesn't expose
+      #      libvulkan.so where `find_package(Vulkan)` looks.
+      # libvulkan-dev + glslang-tools is the standard Ubuntu route and
+      # exposes Vulkan_LIBRARY, Vulkan_INCLUDE_DIR, and glslangValidator
+      # in /usr/{lib,include,bin} where CMake's FindVulkan module
+      # canonically looks.
+      - name: Refresh package indexes (Vulkan SDK)
+        if: matrix.features == 'windows-gpu-no-flash'
+        uses: ./.github/actions/apt-update
+      - name: Install Vulkan SDK (windows-gpu feature only)
+        if: matrix.features == 'windows-gpu-no-flash'
+        # `spirv-headers` is not optional here even though nothing in this repo
+        # includes it. llama.cpp's Vulkan backend gained a
+        # `find_package(SPIRV-Headers)` in its CMake, so from llama-cpp-2
+        # 0.1.156 onward the build fails at CONFIGURE time with "Could not find
+        # a package configuration file provided by SPIRV-Headers" — before a
+        # single Rust file is compiled. It reads like a code incompatibility in
+        # the dependency bump that surfaces it (Dependabot #23) and is a missing
+        # package on the runner.
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libvulkan-dev glslang-tools glslc spirv-headers
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Don't bump this with -vN — the windows-gpu feature pulls in
+          # llama-cpp-sys-2 which CMake-builds `llama.cpp` linked against
+          # Vulkan. A full rebuild needs the Vulkan SDK installed, and
+          # jakoch/install-vulkan-sdk-action has a known cache bug where
+          # the version-detection path drifts from the cached version
+          # (restored 1.4.341.1, expected 1.4.350.0 → CMake "Could NOT
+          # find Vulkan"). On Ubuntu the macOS image-bump issue doesn't
+          # apply, so keeping the cargo cache warm is strictly safer.
+          # If a future image bump invalidates this anyway, pin the
+          # action with `vulkan_version: 1.4.350.0` instead of bumping
+          # the key.
+          #
+          # ONE cache for the three cells, saved by `windows-gpu-no-flash`: its
+          # dependency set contains `candle-cuda`'s, and the `flash-attn` cell
+          # adds only the check-only flash-attn crate (~22 s). Three keys held
+          # ~1.1 GB of the 10 GB budget for one set of dependencies.
+          key: feature-check
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.features == 'windows-gpu-no-flash' }}
+      # candle-kernels' build.rs runs `nvidia-smi` to auto-detect the
+      # compute capability when CUDA_COMPUTE_CAP is unset. Stock GH
+      # runners have no GPU and no nvidia-smi, so we pin the compile
+      # target manually. 80 (Ampere) is the shipped floor (see
+      # release.yml — it is FlashAttention's hard requirement, every
+      # candle-flash-attn kernel source is `_sm80`). `cargo check`
+      # only verifies it compiles; the real arch is chosen at runtime.
+      - run: cargo check --locked ${{ matrix.flags }} --all-targets
+        env:
+          CUDA_COMPUTE_CAP: "80"
+          # Set ONLY for the flash-attn cell (see its matrix comment): skips
+          # compiling the CUTLASS kernels so the Rust type-check runs in
+          # seconds instead of tens of minutes. Empty everywhere else, which
+          # the build script reads as off.
+          CANDLE_FLASH_ATTN_CHECK_ONLY: ${{ matrix.check_only && '1' || '' }}
+          # Every cell: skips llama.cpp's MMQ library in candle-kernels
+          # (`src/ggml_mmq`, a SwarmLLM patch) and still emits its link
+          # directives, as the flash switch above does. Its copied
+          # `common.cuh` names cuBLAS types, and `cuda-nvcc` alone ships no
+          # `cublas_v2.h` — all three cells failed on it (2026-10-21) — and
+          # its eleven template objects are kernels, which this job does not
+          # build. They are built by cache-warm.yml on every `vendor/**`
+          # push and by every release, both on the full toolkit.
+          CANDLE_KERNELS_MMQ_CHECK_ONLY: "1"
+          # Points the flash-attn build script at an out-of-`target/` directory
+          # that DOES NOT EXIST yet, which is the only cheap coverage of the
+          # SwarmLLM patch that makes such a directory usable
+          # (vendor/candle-flash-attn/build.rs). The GPU builds depend on it —
+          # it is what keeps the 19 CUTLASS kernels alive between runs instead
+          # of rebuilding them for ~39 min on every release — and nothing else
+          # in CI compiles that crate, because compiling it is the cost being
+          # avoided. `build_dir` is resolved BEFORE the check-only early
+          # return, so this exercises the patch in seconds: upstream panicked
+          # with "Directory doesn't exists" on a path that was not already
+          # there, and a revert of the `create_dir_all` fails right here.
+          CANDLE_FLASH_ATTN_BUILD_DIR: ${{ matrix.check_only && format('{0}/.flash-attn-ci-probe', runner.temp) || '' }}

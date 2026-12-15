@@ -1,0 +1,354 @@
+use super::private_types::{HfFileInfo, HfModelDetail, HfRepoInfo};
+use super::urlencoding;
+use super::{hf_headers, validate_hf_repo_id, HfModelResult, HF_META_CLIENT};
+
+pub fn extract_quant_tag(filename: &str) -> Option<String> {
+    // Common GGUF quant patterns: Q4_K_M, Q8_0, Q5_K_S, Q6_K, IQ4_XS, F16, F32, BF16
+    let stem = filename.trim_end_matches(".gguf");
+    // Split by common delimiters and look for known quant patterns
+    for part in stem.split(&['-', '.', '_'][..]) {
+        let up = part.to_uppercase();
+        // Match direct hits: F16, F32, BF16
+        if matches!(up.as_str(), "F16" | "F32" | "BF16") {
+            return Some(up);
+        }
+    }
+    // Try regex-like pattern matching for Q/IQ patterns with underscore-joined parts
+    // e.g. "model-Q4_K_M.gguf" or "model.Q8_0.gguf"
+    for segment in stem.split(&['-', '.'][..]) {
+        let up = segment.to_uppercase();
+        let two_letters = up.starts_with("IQ") || up.starts_with("TQ");
+        if (up.starts_with('Q') || two_letters)
+            && up.len() >= 3
+            && up
+                .chars()
+                .nth(if two_letters { 2 } else { 1 })
+                .is_some_and(|c| c.is_ascii_digit())
+        {
+            return Some(up);
+        }
+        // A type no pattern above shapes (`NVFP4`), named as the refused list
+        // names it, so a file of it is known by its name too.
+        if crate::inference::split::UNREADABLE_GGML_TYPES
+            .iter()
+            .any(|&(_, name)| name == up)
+        {
+            return Some(up);
+        }
+    }
+    None
+}
+
+/// Why this node could not host a HuggingFace file, judged by its NAME — the
+/// one rule every path that offers a file to download asks before any header
+/// is fetched: the search's recommendation (`api::admin_hf::search`), the
+/// daily list of what people run (`popular::pick_file`) and the trending
+/// list's size (`offered_quant`). A tester's search recommended an IQ2_XS file
+/// in a repository folder that no node could take (field report 2026-11-03).
+/// The header check stays the real answer — a K-quant's name can hide IQ
+/// tensors (unsloth's Q2_K keeps IQ4_NL down experts) — and passes a file over
+/// when it refuses one (#394). `None`: nothing in the name says it cannot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannotHost {
+    /// An `IQ*` / `TQ*` quantization ([`quant_is_unreadable`]) but IQ4_NL and
+    /// IQ4_XS: candle reads none of the rest, and the header check refuses each.
+    UnreadableQuantization,
+    /// One file of an upload split across several (`-00001-of-00003`): a model
+    /// is cut into parts from ONE file.
+    SplitAcrossFiles,
+    /// A file in a folder of the repository: a download names a bare file
+    /// (`api::admin_hf::is_valid_hf_filename`).
+    InAFolder,
+}
+
+impl CannotHost {
+    /// The reason as the search reports it to the browser, which words it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CannotHost::UnreadableQuantization => "unreadable_quantization",
+            CannotHost::SplitAcrossFiles => "split_across_files",
+            CannotHost::InAFolder => "in_a_folder",
+        }
+    }
+}
+
+/// [`CannotHost`] for `filename`, or `None` where its name raises no reason.
+pub fn cannot_host(filename: &str) -> Option<CannotHost> {
+    if filename.contains('/') || filename.contains('\\') {
+        return Some(CannotHost::InAFolder);
+    }
+    if is_one_file_of_several(filename) {
+        return Some(CannotHost::SplitAcrossFiles);
+    }
+    extract_quant_tag(filename)
+        .filter(|tag| quant_is_unreadable(tag))
+        .map(|_| CannotHost::UnreadableQuantization)
+}
+
+/// Is `filename` the model itself — not a vision projector (`mmproj`) or a
+/// multi-token-prediction head (`mtp-`) uploaded beside it? The one answer for
+/// every path that offers a repo's files: the search's file list
+/// (`model_files`, so its recommendation and its variants), the trending list's
+/// size (`offered_quant`) and the daily list of what people run
+/// (`popular::pick_file`). Two of the three asked it in their own words and the
+/// search did not, so it recommended an `mmproj` file as the model (field
+/// report 2026-11-04). Judged by the file's own name, a folder aside.
+pub fn is_the_model_file(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    !name.contains("mmproj") && !name.starts_with("mtp-")
+}
+
+/// The files of a repo's listing the search offers: GGUF files that are the
+/// model itself ([`is_the_model_file`]).
+pub(super) fn model_files(siblings: Vec<HfFileInfo>) -> Vec<HfFileInfo> {
+    siblings
+        .into_iter()
+        .filter(|f| f.rfilename.ends_with(".gguf") && is_the_model_file(&f.rfilename))
+        .collect()
+}
+
+/// The file of `repo_id` a fetch by repository takes, for
+/// `swarmllm get-model user/repo[:QUANT]` — the form HuggingFace's "Use this
+/// model" hands a local app. `quant` names the quantisation (any case); without
+/// it, the search's own pick ([`super::offered_quant`]: Q4_K_M, else a Q4, else
+/// the lightest). Only a file this node could host ([`cannot_host`]): one
+/// split across several files, in a folder or of an unreadable quantisation is
+/// never chosen, and the refusal says what the repository does offer.
+///
+/// Prior art: llama.cpp's `-hf user/repo[:quant]` and Ollama's
+/// `hf.co/user/repo[:quant]` — the quant is optional and case-insensitive,
+/// Q4_K_M when it is left out, else another file of the repository.
+pub async fn file_for_quant(repo_id: &str, quant: Option<&str>) -> Result<String, FileChoice> {
+    let (files, _) = fetch_gguf_files(&HF_META_CLIENT, repo_id)
+        .await
+        .map_err(|e| {
+            // HuggingFace answers 401 for a repository that does not exist (or
+            // is private) when asked without a token, 404 with one.
+            if e.starts_with(&format!("{LISTING_REFUSED}401"))
+                || e.starts_with(&format!("{LISTING_REFUSED}404"))
+            {
+                FileChoice::NoSuchRepository(format!(
+                    "HuggingFace has no public repository named {repo_id}: check the name \
+                     (owner/repo, as its page shows it)"
+                ))
+            } else {
+                FileChoice::Listing(e)
+            }
+        })?;
+    let names: Vec<&str> = files.iter().map(|f| f.rfilename.as_str()).collect();
+    choose_file(repo_id, &names, quant).map_err(FileChoice::NoneFits)
+}
+
+/// Why [`file_for_quant`] chose no file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChoice {
+    /// No public repository of that name (or a private one).
+    NoSuchRepository(String),
+    /// HuggingFace could not list it — its own trouble or the network's.
+    Listing(String),
+    /// The repository is listed and no file of it fits the ask.
+    NoneFits(String),
+}
+
+/// [`file_for_quant`]'s choice among a repository's model files (`names`, as
+/// [`model_files`] lists them). An asked quantisation is read as the Hub names
+/// it ([`hub_quant_label`]), as the file's own name, or as its bare tag.
+pub(crate) fn choose_file(
+    repo_id: &str,
+    names: &[&str],
+    quant: Option<&str>,
+) -> Result<String, String> {
+    let hostable: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|f| is_the_model_file(f) && cannot_host(f).is_none())
+        .collect();
+    let mut offered: Vec<String> = hostable.iter().filter_map(|f| hub_quant_label(f)).collect();
+    offered.sort();
+    offered.dedup();
+    let none_in = |want: &str| {
+        if offered.is_empty() {
+            format!("{repo_id} has no GGUF file in {want} that this computer can fetch")
+        } else {
+            format!(
+                "{repo_id} has no GGUF file in {want} that this computer can fetch; it offers {}",
+                offered.join(", ")
+            )
+        }
+    };
+    let by = |pick: &dyn Fn(&str) -> bool| {
+        hostable
+            .iter()
+            .copied()
+            .find(|f| pick(f))
+            .map(str::to_string)
+    };
+    let Some(asked) = quant else {
+        let want = super::offered_quant(names.iter().copied()).ok_or_else(|| {
+            if names.is_empty() {
+                format!("{repo_id} has no GGUF model file")
+            } else {
+                format!(
+                    "None of {repo_id}'s GGUF files can be fetched by this computer: each is split \
+                     across several files, in a folder, or in a quantisation it cannot read"
+                )
+            }
+        })?;
+        return by(&|f| extract_quant_tag(f).as_deref() == Some(want.as_str()))
+            .ok_or_else(|| none_in(&want));
+    };
+    let want = asked.trim().to_ascii_uppercase();
+    // The Hub's own label first (`UD-Q4_K_XL`), then the file's exact name, then
+    // the bare tag, so `Q4_K_XL` still finds an Unsloth file named only `UD-`.
+    by(&|f| hub_quant_label(f).as_deref() == Some(want.as_str()))
+        .or_else(|| by(&|f| f.to_ascii_uppercase() == want))
+        .or_else(|| by(&|f| extract_quant_tag(f).as_deref() == Some(want.as_str())))
+        .ok_or_else(|| none_in(&want))
+}
+
+/// The quantisation HuggingFace's pages name `filename` by, which its "Use this
+/// model" commands pass as `owner/repo:<label>`: [`extract_quant_tag`]'s, with an
+/// Unsloth dynamic quant's `UD-` prefix kept (`UD-Q4_K_XL`), since a repository
+/// may hold both. Prior art: huggingface.js `packages/tasks/src/gguf.ts`,
+/// `GGUF_QUANT_RE` = `(?<prefix>UD-)?(?<quant>…)`, the label llama.cpp's `-hf`
+/// and Ollama's `hf.co/` resolve too.
+fn hub_quant_label(filename: &str) -> Option<String> {
+    let tag = extract_quant_tag(filename)?;
+    let ud = format!("UD-{tag}");
+    Some(if filename.to_ascii_uppercase().contains(&ud) {
+        ud
+    } else {
+        tag
+    })
+}
+
+/// A quantization tag this engine cannot read: a type
+/// `split::UNREADABLE_GGML_TYPES` lists, or any `IQ*` / `TQ*` but the IQ types
+/// candle reads (`split::READABLE_IQ_TYPES`: IQ4_NL, IQ4_XS, #404) — a file
+/// name carries an IQ mix's name (`IQ2_M`, `IQ3_XS`) as often as a type's.
+pub fn quant_is_unreadable(tag: &str) -> bool {
+    let up = tag.to_ascii_uppercase();
+    if crate::inference::split::READABLE_IQ_TYPES
+        .iter()
+        .any(|&(_, name)| name == up)
+    {
+        return false;
+    }
+    up.starts_with("IQ")
+        || up.starts_with("TQ")
+        || crate::inference::split::UNREADABLE_GGML_TYPES
+            .iter()
+            .any(|&(_, name)| name == up)
+}
+
+/// `name-00001-of-00003.gguf`: digits, `-of-`, digits.
+fn is_one_file_of_several(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.match_indices("-of-").any(|(at, _)| {
+        lower[..at].ends_with(|c: char| c.is_ascii_digit())
+            && lower[at + 4..].starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
+/// Search HuggingFace for GGUF model files.
+///
+/// Uses the HF API to find repos, then checks for GGUF files in each.
+/// Returns a flat list of downloadable GGUF files with repo + filename.
+pub async fn search_gguf_models(query: &str) -> Result<Vec<HfModelResult>, String> {
+    let client = &*HF_META_CLIENT;
+
+    // Search HF API for models matching query, filtered to gguf tag
+    let url = format!(
+        "https://huggingface.co/api/models?search={}&filter=gguf&sort=downloads&direction=-1&limit=20",
+        urlencoding::encode(query)
+    );
+
+    let resp = hf_headers(client.get(&url))
+        .send()
+        .await
+        .map_err(|e| format!("HF API request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HF API returned {}", resp.status()));
+    }
+
+    let repos: Vec<HfRepoInfo> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse HF response: {e}"))?;
+
+    let mut results = Vec::new();
+
+    // For each repo, look up the file tree to find GGUF files
+    for repo in repos.iter().take(10) {
+        let embedding = super::is_embedding_repo(repo.pipeline_tag.as_deref(), &repo.tags);
+        match fetch_gguf_files(client, &repo.id).await {
+            Ok((files, architecture)) => {
+                for file in files {
+                    results.push(HfModelResult {
+                        repo_id: repo.id.clone(),
+                        filename: file.rfilename.clone(),
+                        size_bytes: file.size.unwrap_or(0),
+                        downloads: repo.downloads.unwrap_or(0),
+                        likes: repo.likes.unwrap_or(0),
+                        embedding,
+                        architecture: architecture.clone(),
+                    });
+                }
+            }
+            Err(e) => {
+                tracing::debug!(repo = %repo.id, error = %e, "Failed to list files for repo");
+            }
+        }
+    }
+
+    tracing::debug!(
+        query,
+        repos_count = repos.len(),
+        gguf_files_found = results.len(),
+        "DIAG: search_gguf_models complete"
+    );
+
+    Ok(results)
+}
+
+/// How [`fetch_gguf_files`] words HuggingFace refusing the listing, before
+/// the status code ([`file_for_quant`] reads it back).
+const LISTING_REFUSED: &str = "File list returned ";
+
+/// Fetch the list of GGUF files in a HuggingFace repo, and the model family
+/// HuggingFace read off its header (`gguf.architecture`, in the same reply).
+async fn fetch_gguf_files(
+    client: &reqwest::Client,
+    repo_id: &str,
+) -> Result<(Vec<HfFileInfo>, Option<String>), String> {
+    validate_hf_repo_id(repo_id)?;
+    let url = format!("https://huggingface.co/api/models/{repo_id}?blobs=true");
+
+    let resp = hf_headers(client.get(&url))
+        .send()
+        .await
+        .map_err(|e| format!("File list request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("{LISTING_REFUSED}{}", resp.status().as_u16()));
+    }
+
+    let detail: HfModelDetail = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse file list: {e}"))?;
+
+    let gguf_files = model_files(detail.siblings.unwrap_or_default());
+    let architecture = detail.gguf.and_then(|g| g.architecture);
+
+    tracing::debug!(
+        repo_id,
+        file_count = gguf_files.len(),
+        architecture = architecture.as_deref().unwrap_or("-"),
+        "DIAG: fetch_gguf_files complete"
+    );
+
+    Ok((gguf_files, architecture))
+}

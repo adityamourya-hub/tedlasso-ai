@@ -1,0 +1,219 @@
+use core::ffi::c_void;
+#[allow(dead_code)]
+extern "C" {
+    // for unquntized models
+    pub fn moe_gemm_wmma(
+        input: *const c_void,         // device pointer [size_m, size_k]
+        weights: *const c_void,       // device pointer [num_experts, size_n, size_k]
+        sorted_token_ids: *const i32, // device pointer [size_m]
+        expert_ids: *const i32,       // host array [size_m] (expert id per sorted token)
+        topk_weights: *const f32,
+        output: *mut c_void,      // device pointer [size_m, size_n]
+        expert_counts: *mut i32,  // pre-allocated buffer [num_experts]
+        expert_offsets: *mut i32, // pre-allocated buffer [num_experts + 1]
+        num_experts: i32,
+        topk: i32,
+        size_m: i32,
+        size_n: i32,
+        size_k: i32,
+        dtype: i32, // 0=float16, 1=bf16 (for input/output)
+        is_prefill: bool,
+        stream: i64,
+    );
+
+    pub fn moe_gemm_gguf(
+        input: *const f32,      // input [size_m, size_k]
+        weights: *const c_void, // weights [num_experts, size_n, size_k]
+        sorted_token_ids: *const i32,
+        expert_ids: *const i32,
+        topk_weights: *const f32, // device ptr or nullptr
+        output: *mut c_void,      // float output [size_m, size_n]
+        num_experts: i32,
+        topk: i32,
+        size_m: i32,
+        size_n: i32,
+        size_k: i32,
+        gguf_dtype: i32,
+        stream: i64,
+    );
+
+    // SwarmLLM patch (#366 (5)): `moe_gemm_gguf` reading expert `e` at
+    // `expert_where[e]` (device-readable addresses, an expert bank's `where`
+    // row), or — null — at `weights + e * stride`. `moe_gemm_gguf` keeps
+    // candle-nn's signature. A null `sorted_token_ids` reads pair `m` as
+    // row `m` (pairs in pick order, unsorted).
+    pub fn moe_gemm_gguf_where(
+        input: *const f32,      // input [size_m, size_k]
+        weights: *const c_void, // weights [num_experts, size_n, size_k]
+        expert_where: *const u64,
+        sorted_token_ids: *const i32,
+        expert_ids: *const i32,
+        topk_weights: *const f32, // device ptr or nullptr
+        output: *mut c_void,      // float output [size_m, size_n]
+        num_experts: i32,
+        topk: i32,
+        size_m: i32,
+        size_n: i32,
+        size_k: i32,
+        gguf_dtype: i32, // Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, and (SwarmLLM patch) Q4_0: 15, Q4_1: 16, Q5_0: 17, Q5_1: 18  (for weights)
+        stream: i64,
+    );
+
+    pub fn moe_gemm_gguf_prefill(
+        input: *const c_void, // input [size_m, size_k]
+        weights: *const u8,   // weights [num_experts, size_n, size_k]
+        sorted_token_ids: *const i32,
+        expert_ids: *const i32,   //must be host ptr
+        topk_weights: *const f32, // device ptr or nullptr
+        output: *mut c_void,      // float output [size_m, size_n]
+        num_experts: i32,
+        topk: i32,
+        size_m: i32,
+        size_n: i32,
+        size_k: i32,
+        input_dtype: i32, // 0=f16, 1=bf16 (for inputs)
+        gguf_dtype: i32,  //Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, and (SwarmLLM patch) Q4_0: 15, Q4_1: 16, Q5_0: 17, Q5_1: 18  (for weights)
+        stream: i64,
+    );
+
+    // SwarmLLM patch: a card layer's routing helpers (`src/moe/moe_route.cu`):
+    // each row's k highest scores' indices, highest first (n <= 512), and the
+    // sum over a token's k picks as candle's `fast_sum` adds them (k <= 16).
+    // SwarmLLM patch: a decode step's gate and up products and their SiLU
+    // product in one launch (`moe_gguf.cu`, `moe_gemm_gguf_silu_kernel`):
+    // output [size_m, size_n] = silu(gate) * up, pair r's input row r / topk.
+    pub fn moe_gemm_gguf_silu_where(
+        input: *const f32,
+        gate_weights: *const c_void,
+        gate_where: *const u64,
+        up_weights: *const c_void,
+        up_where: *const u64,
+        expert_ids: *const i32,
+        output: *mut f32,
+        num_experts: i32,
+        topk: i32,
+        size_m: i32,
+        size_n: i32,
+        size_k: i32,
+        gguf_dtype: i32,
+        stream: i64,
+    );
+    // SwarmLLM patch: a decode step's down product and the sum over each
+    // token's picks in one launch (`moe_gguf.cu`, `moe_gemm_gguf_sum_kernel`):
+    // output [tokens, size_n], topk <= 16.
+    pub fn moe_gemm_gguf_sum_where(
+        input: *const f32,
+        weights: *const c_void,
+        expert_where: *const u64,
+        expert_ids: *const i32,
+        topk_weights: *const f32,
+        output: *mut f32,
+        num_experts: i32,
+        topk: i32,
+        tokens: i32,
+        size_n: i32,
+        size_k: i32,
+        gguf_dtype: i32,
+        stream: i64,
+    );
+    pub fn moe_topk_rows(
+        scores: *const f32,
+        ids: *mut u32,
+        weights: *mut f32,
+        rows: i32,
+        n: i32,
+        k: i32,
+        stream: i64,
+    );
+    pub fn moe_sum_picks(x: *const f32, out: *mut f32, tokens: i32, k: i32, hidden: i32, stream: i64);
+
+    // SwarmLLM patch (FUTURE_WORK #366 (5)): one layer's step through its
+    // expert bank — the decide and the fill of `src/moe/moe_bank.cu`, which
+    // names every buffer. `stream` is the caller's `CUstream`.
+    pub fn moe_bank_place(
+        ids: *const i32,
+        n_ids: i32,
+        n_experts: i32,
+        n_slots: i32,
+        slot_expert: *mut i32,
+        expert_slot: *mut i32,
+        stamp: *mut u32,
+        clock: *mut u32,
+        where_: *mut u64,
+        host: *const u64,
+        slot_base: *const u64,
+        bytes: *const u64,
+        fetch: *mut i32,
+        nfetch: *mut i32,
+        counts: *mut u64,
+        fill_blocks: i32,
+        stream: i64,
+    );
+
+    // SwarmLLM patch (#366 (5)): a prompt's stack of the experts it picks,
+    // each copied from where a layer's expert bank says it is (`moe_bank.cu`).
+    pub fn moe_bank_gather(
+        fetch: *const i32,
+        nfetch: *const i32,
+        n_used: i32,
+        n_experts: i32,
+        where_: *const u64,
+        host: *const u64,
+        dst_base: *const u64,
+        bytes: *const u64,
+        counts: *mut u64,
+        fill_blocks: i32,
+        stream: i64,
+    );
+}
+
+// SwarmLLM patch: llama.cpp's int8 tensor-core quantized matmul, built from
+// `src/ggml_mmq` (see `swarm_mmq.cuh` there). `ggml_type` is the GGUF type id;
+// `stream` the caller's `CUstream`. Every status is `swarm_mmq_status`: 0 ok,
+// 1 unsupported, 2 fixup buffer too small, 3 CUDA error, 4 no tile fits.
+#[allow(dead_code)]
+extern "C" {
+    /// 1 where the kernel runs on the current device (int8 tensor cores and
+    /// 48 KiB of shared memory a block).
+    pub fn swarm_mmq_available() -> i32;
+
+    /// The activation scale layout a weight type reads (0/1/2), -1 if the
+    /// type is not covered. Equal layouts can share a quantized activation.
+    pub fn swarm_mmq_q8_1_layout(ggml_type: i32) -> i32;
+
+    /// Bytes of a quantized activation of `ncols_y` rows of `ncols_x` values.
+    pub fn swarm_mmq_q8_1_bytes(ncols_x: i64, ncols_y: i64) -> usize;
+
+    pub fn swarm_mmq_quantize(
+        y: *const f32,
+        vy: *mut c_void,
+        ggml_type: i32,
+        ncols_x: i64,
+        ncols_y: i64,
+        stride_y: i64,
+        stream: i64,
+    ) -> i32;
+
+    /// `dst[ncols_y][nrows_x] = vy · xᵀ`. `launch == 0` only sets `need` (the
+    /// floats of fixup buffer the launch will want) and raises the chosen
+    /// kernel's shared-memory limit if it never was; nothing is enqueued.
+    pub fn swarm_mmq_matmul(
+        ggml_type: i32,
+        x: *const c_void,
+        vy: *const c_void,
+        dst: *mut f32,
+        fixup: *mut f32,
+        fixup_floats: usize,
+        need: *mut usize,
+        ncols_x: i64,
+        nrows_x: i64,
+        ncols_y: i64,
+        launch: i32,
+        stream: i64,
+    ) -> i32;
+
+    /// Raises, on the current device, the shared-memory limit of the kernel a
+    /// product of at most 8 rows against a weight of `ggml_type` picks, so
+    /// such a product may then be captured into a CUDA graph. 0 = done.
+    pub fn swarm_mmq_prepare_few_rows(ggml_type: i32) -> i32;
+}

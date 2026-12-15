@@ -1,0 +1,31 @@
+/* SwarmLLM — shared utility classes (badges) */
+
+/* ---- Badges ----
+   One unified pill style — bordered tint, uppercase, compact.
+   Combine the base .badge with a color modifier.
+*/
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--badge-font-size);
+  font-weight: var(--badge-font-weight);
+  line-height: 1.3;
+  padding: var(--badge-padding);
+  border-radius: var(--badge-radius);
+  letter-spacing: var(--badge-letter-spacing);
+  text-transform: uppercase;
+  border: var(--badge-border-width) solid transparent;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.badge-green  { color: var(--green-text);  background: rgba(34,197,94,0.12);   border-color: rgba(34,197,94,0.3);  }
+.badge-orange { color: var(--orange-text); background: var(--orange-dim);      border-color: rgba(245,158,11,0.3); }
+.badge-purple { color: var(--purple-text); background: var(--purple-dim);      border-color: rgba(167,139,250,0.3); }
+.badge-claude { color: var(--claude-text); background: var(--claude-dim);      border-color: rgba(217,119,87,0.3); }
+
+/* A message standing in for a grid's contents — "nothing here yet", an error —
+   spans the whole grid instead of being dealt one column. Without it the
+   Models tab greeted a node with no models by wrapping one sentence into a
+   220px column four lines deep, which is what an empty grid cell is. */
+.grid-empty { grid-column: 1 / -1; }

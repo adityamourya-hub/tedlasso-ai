@@ -1,0 +1,36 @@
+# Build artifacts
+target/
+
+# Version control
+.git/
+.gitignore
+
+# Documentation
+docs/
+*.md
+!README.md
+
+# CI/CD
+.github/
+
+# Testing
+tests/
+
+# Development tools
+.claude/
+.env
+.env.*
+.vscode/
+.idea/
+
+# SDKs (not needed in container)
+python/
+js/
+
+# Monitoring stack (separate deployment)
+monitoring/
+
+# OS files
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
