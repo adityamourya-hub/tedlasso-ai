@@ -1,6 +1,6 @@
 # Benchmarking
 
-SwarmLLM ships with a built-in bench command and a set of reproducible
+TedLasso AI ships with a built-in bench command and a set of reproducible
 recipes under `docs/plans/benchmarks/`. This chapter covers both.
 
 ## Quick: `swarmllm bench`

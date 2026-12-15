@@ -2,7 +2,7 @@
 
 OpenAI's `/v1/responses` is the default API for o-series and gpt-5-series
 models in 2026 and the replacement for the sunsetting Assistants API
-(2026-08-26). SwarmLLM exposes the full v1 surface plus follow-on
+(2026-08-26). TedLasso AI exposes the full v1 surface plus follow-on
 features such as resumable streams, async background runs, MCP tool
 integration, and conversation chaining via `previous_response_id`.
 
@@ -40,7 +40,7 @@ All endpoints accept the same Bearer-auth header as the rest of the API.
    `response_format`). Function tools and `tool_choice` translate through;
    built-in tools (`web_search`, `file_search`, `computer_use_preview`,
    `code_interpreter`, `image_generation`, `mcp`, `custom`) are rejected
-   with HTTP 400 because they require backing infrastructure SwarmLLM
+   with HTTP 400 because they require backing infrastructure TedLasso AI
    does not run.
 
 A response that ran locally or on the swarm names the computers that served it,
@@ -120,7 +120,7 @@ actions.
 - `custom` tools with Lark / regex grammars — rejected on local, forwarded
   on cloud. Local grammar-constrained generation is a candle-side project.
 - Audio input on `/v1/responses` — `input_audio` returns 400; needs a
-  Whisper-class transcription model SwarmLLM doesn't currently expose.
+  Whisper-class transcription model TedLasso AI doesn't currently expose.
 - Binary file inputs in `input_file{file_data}` — UTF-8 only; PDF/docx/
   image-bytes payloads are rejected with a clear hint pointing at
   `input_image` (for images) or server-side text extraction.

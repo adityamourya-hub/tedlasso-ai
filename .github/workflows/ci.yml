@@ -265,7 +265,7 @@ jobs:
         if: runner.os == 'Linux' && matrix.features == 'dev,claude-subscription'
         env:
           RUSTDOCFLAGS: "-D rustdoc::broken_intra_doc_links -D rustdoc::invalid_html_tags -A rustdoc::private_intra_doc_links"
-        run: cargo doc --locked --no-deps --document-private-items ${{ matrix.flags }} -p swarmllm -p swarmllm-types
+        run: cargo doc --locked --no-deps --document-private-items ${{ matrix.flags }} -p tedlasso-ai -p swarmllm-types
 
   test:
     name: Test (${{ matrix.os }})

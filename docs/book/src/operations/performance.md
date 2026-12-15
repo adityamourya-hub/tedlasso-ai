@@ -1,6 +1,6 @@
 # Performance & Inference Speedups
 
-SwarmLLM's distributed inference path ships with a stack of optimisations
+TedLasso AI's distributed inference path ships with a stack of optimisations
 that are **on by default** — you get them without touching a config. This
 chapter names each one, explains what it does, and shows the measured win
 so you can tell which levers matter for your workload.
@@ -210,7 +210,7 @@ plus a coordinator loop in `pipeline/dsd.rs`.
   computer holding both ends keeps them itself ("Start and finish on this
   computer", on by default where possible) and one holding none runs no part;
   both check in batches, as before.
-- **The guesser** is a small model of the same family, run by SwarmLLM's
+- **The guesser** is a small model of the same family, run by TedLasso AI's
   own engine from its parts. A computer that splits a model with none fetches
   one (since 0.3.248): the largest small model of that family which other
   computers already share and which can guess for it — never more than 2 GiB

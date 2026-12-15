@@ -1,16 +1,16 @@
 # Claude Subscription Provider
 
-Use your existing Claude Pro, Max, Team, or Enterprise subscription to access Claude models through SwarmLLM — no API key or per-token charges needed.
+Use your existing Claude Pro, Max, Team, or Enterprise subscription to access Claude models through TedLasso AI — no API key or per-token charges needed.
 
 > **Feature-gated**: Build with `--features claude-subscription` to enable. This feature is isolated behind a compile-time flag for easy removal.
 
 ## How It Works
 
-When enabled, SwarmLLM spawns the `claude` CLI as a subprocess for each Claude model request:
+When enabled, TedLasso AI spawns the `claude` CLI as a subprocess for each Claude model request:
 
 ```
 Client Request (OpenAI or Anthropic format)
-  → SwarmLLM API (openai/mod.rs / anthropic/mod.rs)
+  → TedLasso AI API (openai/mod.rs / anthropic/mod.rs)
     → Provider resolution: model starts with "claude-"
       → Claude subscription enabled? → Spawn subprocess
       → Else: use Anthropic API key (existing behavior)
@@ -40,7 +40,7 @@ claude login
 
 This opens a browser window. Sign in with your Claude Pro/Max/Team/Enterprise account.
 
-### 3. Build SwarmLLM with the feature
+### 3. Build TedLasso AI with the feature
 
 ```bash
 cargo build --release --features claude-subscription

@@ -1,6 +1,6 @@
 # MCP Server
 
-SwarmLLM includes a native [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server at `POST /mcp`. This enables AI agents like Claude Code, Cursor, VS Code Copilot, and other MCP-compatible tools to use your SwarmLLM node as a tool provider.
+TedLasso AI includes a native [Model Context Protocol](https://modelcontextprotocol.io/) (MCP) server at `POST /mcp`. This enables AI agents like Claude Code, Cursor, VS Code Copilot, and other MCP-compatible tools to use your TedLasso AI node as a tool provider.
 
 **Protocol version:** 2025-11-25 (JSON-RPC 2.0 over HTTP); 2025-06-18, 2025-03-26 and 2024-11-05 are also accepted.
 
@@ -201,7 +201,7 @@ Offload a task to the most appropriate model based on a tier preference. Tiers: 
 
 ### `node_info`
 
-Get information about the SwarmLLM node: its version, the models it holds and serves, connected peers, request counts, and how many cloud models each provider offers, with a sample of ten. The `models` tool lists every model.
+Get information about the TedLasso AI node: its version, the models it holds and serves, connected peers, request counts, and how many cloud models each provider offers, with a sample of ten. The `models` tool lists every model.
 
 ```json
 {
@@ -267,7 +267,7 @@ Add to `.vscode/mcp.json` in your project:
 }
 ```
 
-Copilot Chat will discover SwarmLLM's tools automatically. Use them by asking Copilot to research, compare models, or batch prompts.
+Copilot Chat will discover TedLasso AI's tools automatically. Use them by asking Copilot to research, compare models, or batch prompts.
 
 ### Cursor / Windsurf / Other MCP Clients
 
@@ -281,12 +281,12 @@ Auth: Bearer token in Authorization header
 
 ### Continue.dev (OpenAI API)
 
-If your IDE extension supports the OpenAI API format, point it directly at SwarmLLM:
+If your IDE extension supports the OpenAI API format, point it directly at TedLasso AI:
 
 ```json
 {
   "models": [{
-    "title": "SwarmLLM Local",
+    "title": "TedLasso AI Local",
     "provider": "openai",
     "model": "qwen2.5-coder-7b",
     "apiBase": "http://localhost:8800/v1",

@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=SwarmLLM
+Name=TedLasso AI
 GenericName=AI models shared between computers
 Comment=Run AI models with other computers; the dashboard opens in your browser
 Exec=swarmllm

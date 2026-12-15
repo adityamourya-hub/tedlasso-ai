@@ -733,7 +733,7 @@ impl NetworkManager {
                 // reads that absence as "disconnected too early" and re-dials it
                 // forever — declining to register a foreign peer would otherwise
                 // trade a wrong peer-list entry for an endless dial loop.
-                tracing::trace!(%peer_id, "Not re-dialling a peer that does not speak SwarmLLM");
+                tracing::trace!(%peer_id, "Not re-dialling a peer that does not speak TedLasso AI");
             } else {
                 // Peer was never registered (connection died before Identify).
                 // This typically happens during mDNS simultaneous-dial race.
@@ -805,7 +805,7 @@ impl NetworkManager {
                 // proved the gate useless.
                 tracing::debug!(
                     %peer_id, site,
-                    "Not dialling a peer that does not speak SwarmLLM"
+                    "Not dialling a peer that does not speak TedLasso AI"
                 );
                 return Ok(());
             }

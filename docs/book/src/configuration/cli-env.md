@@ -18,10 +18,10 @@
 
 | Command | Description |
 |---|---|
-| `run` | Start SwarmLLM (the default when no subcommand is given). `--anchor` runs a relay-only computer with no models; `--no-update-check` turns update checking off for that run |
-| `status` | Show what the running SwarmLLM is doing (`--json` for raw output) |
+| `run` | Start TedLasso AI (the default when no subcommand is given). `--anchor` runs a relay-only computer with no models; `--no-update-check` turns update checking off for that run |
+| `status` | Show what the running TedLasso AI is doing (`--json` for raw output) |
 | `chat` | Chat in the terminal with streaming replies |
-| `bench` | Measure speed against the running SwarmLLM |
+| `bench` | Measure speed against the running TedLasso AI |
 | `peers` | List connected computers (`--json` for raw output) |
 | `diagnostics` | Print a report for a bug report — safe to post publicly (`--full` includes network addresses; don't post that) |
 | `get-model [smoke\|standard\|stress]` | Download a shared test model (no tier lists them; `--all` downloads every part) |
@@ -58,7 +58,7 @@
 
 Link your own devices so they serve each other privately. With the group's
 **Private Mode** on, your requests stay on these devices (and, by default,
-other SwarmLLM computers on your local network).
+other TedLasso AI computers on your local network).
 
 | Command | Description |
 |---|---|
@@ -78,7 +78,7 @@ swarmllm pool invite-code   # → swarmpool://… (a long code)
 swarmllm pool join 'swarmpool://…'
 ```
 
-> **Note**: This links YOUR own devices. It's different from connecting to the SwarmLLM network (which uses `swarm://` peer addresses).
+> **Note**: This links YOUR own devices. It's different from connecting to the TedLasso AI network (which uses `swarm://` peer addresses).
 
 ## Environment Variables
 

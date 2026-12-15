@@ -1,7 +1,7 @@
 {
   "name": "swarmllm",
   "version": "0.1.0",
-  "description": "JavaScript/TypeScript client for SwarmLLM — zero-dependency, Node.js 18+",
+  "description": "JavaScript/TypeScript client for TedLasso AI — zero-dependency, Node.js 18+",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {

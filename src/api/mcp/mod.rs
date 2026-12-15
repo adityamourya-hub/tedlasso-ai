@@ -42,7 +42,7 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Server instructions for MCP Tool Search discovery.
 /// Claude Code reads this to know when to load our tools.
-const SERVER_INSTRUCTIONS: &str = "SwarmLLM is a decentralized LLM inference network. \
+const SERVER_INSTRUCTIONS: &str = "TedLasso AI is a decentralized LLM inference network. \
 Use these tools when you need to: run inference on local/network models, \
 compare multiple models side-by-side, fan out research questions to many models in parallel, \
 execute batch prompts across different models concurrently, or check node status. \
@@ -120,7 +120,7 @@ pub async fn handle_mcp(
         "sampling/createMessage" => JsonRpcResponse::error(
             req.id,
             METHOD_NOT_FOUND,
-            "sampling/createMessage is not implemented. SwarmLLM is a \
+            "sampling/createMessage is not implemented. TedLasso AI is a \
              tools-only MCP server — invoke inference via the `tools/call` \
              method (use `tools/list` to discover available tools).",
         ),
@@ -304,7 +304,7 @@ mod tests {
         assert!(result["instructions"]
             .as_str()
             .unwrap()
-            .contains("SwarmLLM"));
+            .contains("TedLasso AI"));
     }
 
     #[test]

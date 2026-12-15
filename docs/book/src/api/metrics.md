@@ -1,6 +1,6 @@
 # Prometheus Metrics
 
-SwarmLLM exposes a Prometheus-compatible metrics endpoint at `GET /metrics`. It answers without a key only to a request made on the node's own machine, and not even then when `api.metrics_auth_required = true`; from anywhere else send `Authorization: Bearer <api key>` (see [Monitoring](../operations/monitoring.md)).
+TedLasso AI exposes a Prometheus-compatible metrics endpoint at `GET /metrics`. It answers without a key only to a request made on the node's own machine, and not even then when `api.metrics_auth_required = true`; from anywhere else send `Authorization: Bearer <api key>` (see [Monitoring](../operations/monitoring.md)).
 
 ## Available Metrics
 

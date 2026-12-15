@@ -55,7 +55,7 @@ lines:
 
 ```ini
 [Unit]
-Description=SwarmLLM P2P Inference Node
+Description=TedLasso AI P2P Inference Node
 After=network-online.target
 Wants=network-online.target
 
@@ -249,7 +249,7 @@ server {
 }
 ```
 
-**Do not proxy over `127.0.0.1`.** SwarmLLM treats someone at the machine
+**Do not proxy over `127.0.0.1`.** TedLasso AI treats someone at the machine
 itself as the owner: it hands the dashboard its API key automatically, serves
 `/metrics` without a key, and allows updating and shutting the node down.
 Behind a proxy on the same host, every visitor used to arrive from 127.0.0.1 —

@@ -1,6 +1,6 @@
 # Shard-Only Mode
 
-SwarmLLM supports **shard-only operation** — a node only needs individual shard files (~512 MB each) plus a small GGUF header (~6 MB), not the full model file.
+TedLasso AI supports **shard-only operation** — a node only needs individual shard files (~512 MB each) plus a small GGUF header (~6 MB), not the full model file.
 
 ## How It Works
 
@@ -16,7 +16,7 @@ A model directory in shard-only mode:
 └── ...
 ```
 
-SwarmLLM automatically extracts `gguf_header.bin` from `shard_000.bin` when first needed. The `ShardReader` constructs a virtual GGUF from header + shard files, so the model parser works exactly as if the full GGUF were present.
+TedLasso AI automatically extracts `gguf_header.bin` from `shard_000.bin` when first needed. The `ShardReader` constructs a virtual GGUF from header + shard files, so the model parser works exactly as if the full GGUF were present.
 
 ## Why This Matters
 

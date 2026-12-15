@@ -135,9 +135,9 @@ pub fn clear_gpu_runtime_failure() -> bool {
 /// process is sufficient: the fault is that this process holds libraries that
 /// no longer match the driver, and a new process picks up matching ones.
 pub fn gpu_became_unavailable_message() -> String {
-    "SwarmLLM cannot use your graphics card any more, so it cannot load models on this computer. \
+    "TedLasso AI cannot use your graphics card any more, so it cannot load models on this computer. \
      This almost always means the graphics driver was updated — or a game updated it — while \
-     SwarmLLM was running. Restarting SwarmLLM fixes it."
+     TedLasso AI was running. Restarting TedLasso AI fixes it."
         .to_string()
 }
 
@@ -249,7 +249,7 @@ pub fn missing_cuda_libraries_message(missing: &[&str]) -> String {
          libraries, and {} could not be found. Running on the processor instead — everything \
          still works, just slower. To use the card, install them (Ubuntu or Debian: \
          `sudo apt install libcublas12 libcublaslt12 libcurand10 libnvrtc12`, or NVIDIA's CUDA \
-         Toolkit 12) and restart SwarmLLM.",
+         Toolkit 12) and restart TedLasso AI.",
         missing.join(", ")
     )
 }

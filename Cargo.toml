@@ -17,16 +17,19 @@ exclude = [
 # carried is upstream since 0.49.4.
 
 [package]
-name = "swarmllm"
+name = "tedlasso-ai"
 version = "0.3.346-alpha"
 edition = "2021"
 default-run = "swarmllm"
-description = "Decentralized peer-to-peer LLM inference network"
+description = "TedLasso AI — Decentralized peer-to-peer LLM inference network"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/enapt/SwarmLLM"
 keywords = ["llm", "p2p", "inference", "distributed", "decentralized"]
 categories = ["network-programming", "command-line-utilities"]
 rust-version = "1.90"
+
+[lib]
+name = "swarmllm"
 
 [[bin]]
 name = "swarmllm"
@@ -573,7 +576,7 @@ maintainer = "SwarmLLM (security reports: https://github.com/enapt/SwarmLLM/secu
 depends = "$auto, openssl (>= 3.0)"
 section = "net"
 priority = "optional"
-extended-description = """SwarmLLM is a single binary that functions as a peer-to-peer node \
+extended-description = """TedLasso AI is a single binary that functions as a peer-to-peer node \
 in a decentralized LLM inference network. Each node participates in a P2P network, \
 runs an HTTP server (OpenAI-compatible API + admin dashboard), and manages local \
 resources (GPU/CPU compute, storage, bandwidth)."""

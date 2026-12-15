@@ -213,6 +213,7 @@ fn identical_by_nature(english: &str) -> bool {
         "API",
         "ID",
         "HuggingFace",
+        "TedLasso",
         "SwarmLLM",
         "AI",
         "Ping",

@@ -2,7 +2,7 @@
 
 ## Start here: why was that request slow, or where did it fail?
 
-SwarmLLM logs to the window it runs in and to `logs/swarmllm.log` in the data directory — `~/.local/share/swarmllm/` on Linux, `~/Library/Application Support/swarmllm/` on macOS, `%APPDATA%\swarmllm\` on Windows (it starts over
+TedLasso AI logs to the window it runs in and to `logs/swarmllm.log` in the data directory — `~/.local/share/swarmllm/` on Linux, `~/Library/Application Support/swarmllm/` on macOS, `%APPDATA%\swarmllm\` on Windows (it starts over
 at 50 MB and keeps three older ones, `swarmllm.log.1` the newest). Docker:
 `docker compose logs` as well; .deb package: `journalctl -u swarmllm` as well.
 The examples below call that file `node.log`.
@@ -81,10 +81,10 @@ stream, because a header cannot be revised once sent.
 /ip4/203.0.113.50/udp/8800/quic-v1/p2p/12D3KooW...
 ```
 
-**Firewall:** SwarmLLM needs **TCP port 8810** (P2P) and optionally **UDP port 8800** (QUIC) open.
+**Firewall:** TedLasso AI needs **TCP port 8810** (P2P) and optionally **UDP port 8800** (QUIC) open.
 - **Linux:** `sudo ufw allow 8810/tcp && sudo ufw allow 8800/udp`
 - **Windows:** Windows Defender Firewall > Inbound Rules > New > Port > TCP 8810 + UDP 8800
-- **macOS:** System Settings > Network > Firewall > allow SwarmLLM
+- **macOS:** System Settings > Network > Firewall > allow TedLasso AI
 
 **Same LAN?** Use local IP (e.g., `192.168.1.x`). LAN peers should be found automatically via mDNS.
 
@@ -119,7 +119,7 @@ and so does `swarmllm status`. The reasons, and what to do:
 | Needs more graphics memory than was free | Other models or programs held the card's memory when this one started | Nothing: it moves to the card once memory frees up |
 | Set to use the processor only | `inference.gpu_layers = 0` | Change it in Settings if you did not mean it |
 | Card older than this build supports | This build's kernels need a newer card (on Linux, RTX 30-series or newer) | Nothing; the processor is used |
-| Lost access to the graphics card | The graphics libraries went away, usually a driver update while SwarmLLM ran | Restart SwarmLLM |
+| Lost access to the graphics card | The graphics libraries went away, usually a driver update while TedLasso AI ran | Restart TedLasso AI |
 | The graphics driver is not answering (0.3.230+) | The driver has not answered for a minute or more (it is resetting the card); a pause of a few seconds is waited out on the card instead | Nothing: it moves back once the driver answers |
 
 A model too big for the card whole runs partly on it ("N of M layers on the
@@ -137,7 +137,7 @@ lsof -i :8800                 # Find what's using 8800
 ## Dashboard opens but nothing saves
 
 Symptoms: the page loads from another device, but the setup wizard's "Start
-SwarmLLM" button appears to do nothing, settings won't save, and panels sit
+TedLasso AI" button appears to do nothing, settings won't save, and panels sit
 empty. The hardware panel may say "CPU only" on a machine that has a GPU.
 
 Every admin call is returning 401 because the page was never handed an access
@@ -153,7 +153,7 @@ bar, because those rewrite the source address by default.
 Two ways through:
 
 - Paste your access key into the banner. It's in the `api_key` file in the data
-  directory (read it from inside the container, if that's where SwarmLLM runs),
+  directory (read it from inside the container, if that's where TedLasso AI runs),
   and is remembered per node so this is a one-time step per browser.
 - Turn on **Allow access from my local network** in Settings → Identity &
   Access. This applies immediately without restarting the node, which matters
@@ -188,7 +188,7 @@ stop?" lists the log lines to check, in order.
 
 ## Slow First Request
 
-If the first inference request to a model takes noticeably longer than subsequent ones, this is expected. SwarmLLM uses **on-demand model loading** — models whose shards are on disk but not loaded into VRAM are loaded when first requested. If VRAM is full, an LRU eviction occurs first. Subsequent requests to the same model will be fast.
+If the first inference request to a model takes noticeably longer than subsequent ones, this is expected. TedLasso AI uses **on-demand model loading** — models whose shards are on disk but not loaded into VRAM are loaded when first requested. If VRAM is full, an LRU eviction occurs first. Subsequent requests to the same model will be fast.
 
 ## Slow Inference
 
@@ -205,14 +205,14 @@ working as intended — it is how models larger than any one computer run.
 
 How much of your computer this may take is set by **Settings → Contribution
 Level**: a lower level leaves more of it for you. On a graphics card,
-SwarmLLM uses free memory while it has work and gives it back when idle. On a
+TedLasso AI uses free memory while it has work and gives it back when idle. On a
 connection your computer reports as metered (a phone hotspot, for example),
 work for other computers pauses.
 
 ## Database Corrupted
 
 ```bash
-# Stop SwarmLLM first, then back up just the database
+# Stop TedLasso AI first, then back up just the database
 cp ~/.local/share/swarmllm/db.redb ~/swarmllm-db-backup.redb
 rm ~/.local/share/swarmllm/db.redb
 ./swarmllm run
@@ -224,7 +224,7 @@ group.
 
 ## GPU Out of Memory
 
-If a model is bigger than your graphics card, SwarmLLM puts as many of its
+If a model is bigger than your graphics card, TedLasso AI puts as many of its
 layers on the card as fit and runs the rest on the processor. If loading on
 the card still runs out of memory, it retries on the processor and logs:
 
@@ -233,7 +233,7 @@ GPU OOM — retrying model load on CPU
 ```
 
 The processor is 5-20x slower, and a model that doesn't fit in the memory
-SwarmLLM may use is refused rather than swapped. To avoid OOM:
+TedLasso AI may use is refused rather than swapped. To avoid OOM:
 - Use smaller quantizations (Q4 instead of Q8)
 - Use a model that fits in VRAM (check model size vs available VRAM in the dashboard)
 - For models too large for one GPU, use distributed inference across multiple nodes
@@ -256,11 +256,11 @@ The daemon reclaims VRAM in two ways:
   v0.3.270 such a model stayed loaded for up to an hour). Set
   `idle_unload_secs = 0` to keep every loaded model resident.
 - **When another program takes the card (automatic):** if a game or a video
-  editor takes graphics memory SwarmLLM's models were loaded into, the daemon
+  editor takes graphics memory TedLasso AI's models were loaded into, the daemon
   gives back what it can — the largest model that is not answering anyone loads
   fewer of its parts onto the card. A model answering a request is left alone,
   the parts stay on disk, and the model grows back once the memory is free. A
-  card full of SwarmLLM's own model is normal and triggers nothing.
+  card full of TedLasso AI's own model is normal and triggers nothing.
 
 To free VRAM immediately, restart the daemon, or lower `contribution`. There is no
 leak here — the `model-worker` subprocess holding a model is killed (freeing all
@@ -366,7 +366,7 @@ Leave `inference.share_prefix_cache_with_peers = false` (the default).
 
 ## Running the Test Suite
 
-Building SwarmLLM and running its tests is covered in
+Building TedLasso AI and running its tests is covered in
 [CONTRIBUTING.md](https://github.com/enapt/SwarmLLM/blob/main/CONTRIBUTING.md).
 See [Benchmarking](./operations/benchmarking.md) for reproducing the
 performance benchmarks and [Performance](./operations/performance.md)

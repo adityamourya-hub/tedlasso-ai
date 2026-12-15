@@ -28,7 +28,7 @@
   <meta name="client-addr" content="__SWARMLLM_CLIENT_ADDR__">
   <meta name="client-trust" content="__SWARMLLM_CLIENT_TRUST__">
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-  <title>SwarmLLM — Join the Swarm</title>
+  <title>TedLasso AI — Join the Swarm</title>
   <link rel="stylesheet" href="/static/css/utilities.css">
   <link rel="stylesheet" href="/static/css/style.css">
   <link rel="stylesheet" href="/static/css/claude-code.css">
@@ -53,7 +53,7 @@
 
       <!-- Header (title + subtitle stacked) -->
       <div class="setup-header">
-        <h2 id="setup-title" data-i18n="setup.welcome">Welcome to SwarmLLM</h2>
+        <h2 id="setup-title" data-i18n="setup.welcome">Welcome to TedLasso AI</h2>
         <p class="setup-subtitle" data-i18n="setup.subtitle">Chat with AI using your own computer, or team up with others to run bigger models</p>
       </div>
 
@@ -132,7 +132,7 @@
             <option value="auto" selected data-i18n="settings.contribution_mode_auto">Auto</option>
             <option value="manual" data-i18n="settings.contribution_mode_manual">Manual</option>
           </select>
-          <span class="text-muted field-hint" data-i18n="settings.contribution_mode_hint_auto">Auto: SwarmLLM adjusts automatically — hosting more model parts when needed, less when others have it covered. Stays within the cap below.</span>
+          <span class="text-muted field-hint" data-i18n="settings.contribution_mode_hint_auto">Auto: TedLasso AI adjusts automatically — hosting more model parts when needed, less when others have it covered. Stays within the cap below.</span>
         </div>
 
         <!-- Auto-download toggle (modernized as toggle row) -->
@@ -141,7 +141,7 @@
             <input type="checkbox" id="setup-auto-manage" checked>
             <span class="setup-toggle-content">
               <span class="setup-toggle-title" data-i18n="setup.auto_download_label">Help the network (recommended)</span>
-              <span class="setup-toggle-desc" data-i18n="setup.auto_download_desc">SwarmLLM will automatically store and share parts of popular AI models so your neighbours can use them. Uses some disk space and bandwidth — you can set limits in Settings.</span>
+              <span class="setup-toggle-desc" data-i18n="setup.auto_download_desc">TedLasso AI will automatically store and share parts of popular AI models so your neighbours can use them. Uses some disk space and bandwidth — you can set limits in Settings.</span>
             </span>
           </label>
         </div>
@@ -164,7 +164,7 @@
           </div>
           <div class="setup-auto-discover-body">
             <strong data-i18n="setup.auto_discover_title">You're already on the swarm</strong>
-            <p class="text-muted text-sm mt-0" data-i18n="setup.auto_discover_lead">This computer joins the public swarm over the internet automatically, and also finds any SwarmLLM computers on your own network — no setup needed.</p>
+            <p class="text-muted text-sm mt-0" data-i18n="setup.auto_discover_lead">This computer joins the public swarm over the internet automatically, and also finds any TedLasso AI computers on your own network — no setup needed.</p>
           </div>
         </div>
 
@@ -196,7 +196,7 @@
           <div class="setup-advanced-body">
             <div class="mb-2">
               <label class="field-label" for="setup-invite-code" data-i18n="setup.connect_peer">Connect to a specific computer</label>
-              <p class="text-muted text-sm setup-section-desc" data-i18n="setup.connect_peer_desc">Paste a swarm address from someone already running SwarmLLM. Usually only needed if auto-discovery is blocked.</p>
+              <p class="text-muted text-sm setup-section-desc" data-i18n="setup.connect_peer_desc">Paste a swarm address from someone already running TedLasso AI. Usually only needed if auto-discovery is blocked.</p>
               <div class="flex gap-1">
                 <input type="text" id="setup-invite-code" placeholder="swarm://..." class="flex-1 mono">
                 <button class="btn btn-sm" id="setup-invite-join" data-i18n="setup.connect_btn">Connect</button>
@@ -205,7 +205,7 @@
             </div>
             <div class="setup-advanced-divider">
               <label class="field-label" for="setup-pool-code" data-i18n="setup.link_device">Link your other devices</label>
-              <p class="text-muted text-sm setup-section-desc" data-i18n="setup.link_device_desc">If you already have SwarmLLM running on another machine, enter the invite code to link this device to it.</p>
+              <p class="text-muted text-sm setup-section-desc" data-i18n="setup.link_device_desc">If you already have TedLasso AI running on another machine, enter the invite code to link this device to it.</p>
               <div class="flex gap-1">
                 <textarea id="setup-pool-code" rows="2" placeholder="swarmpool://..." class="flex-1 pool-code-input mono"></textarea>
                 <button class="btn btn-sm" id="setup-pool-join" data-i18n="pool.join">Link</button>
@@ -292,7 +292,7 @@
           <input type="text" id="settings-api-key" readonly class="flex-1 mono text-sm" style="background:var(--bg-primary)" data-i18n-placeholder="dashboard.loading" placeholder="Loading..." value="">
           <button class="btn btn-sm" id="btn-copy-api-key" data-i18n-title="settings.copy_token_title" title="Copy access token" data-i18n="actions.copy">Copy</button>
         </div>
-        <span class="text-muted field-hint" data-i18n="settings.access_token_hint">Your private key for connecting other apps to SwarmLLM. Keep it secret.</span>
+        <span class="text-muted field-hint" data-i18n="settings.access_token_hint">Your private key for connecting other apps to TedLasso AI. Keep it secret.</span>
       </div>
       <div class="form-group">
         <div class="flex-center gap-1">
@@ -302,7 +302,7 @@
           </label>
           <span data-i18n="settings.trust_lan">Allow access from my local network</span>
         </div>
-        <span class="text-muted field-hint" data-i18n="settings.trust_lan_desc">Let devices on your local network open this dashboard without pasting a key. Turn this on if you reach SwarmLLM through a Tailscale subnet router or a container, where requests arrive from your router's address rather than your own.</span>
+        <span class="text-muted field-hint" data-i18n="settings.trust_lan_desc">Let devices on your local network open this dashboard without pasting a key. Turn this on if you reach TedLasso AI through a Tailscale subnet router or a container, where requests arrive from your router's address rather than your own.</span>
       </div>
       <div class="form-group">
         <label for="settings-update-mode" data-i18n="settings.update_mode">Software updates</label>
@@ -423,7 +423,7 @@
           <option value="auto" selected data-i18n="settings.contribution_mode_auto">Auto</option>
           <option value="manual" data-i18n="settings.contribution_mode_manual">Manual</option>
         </select>
-        <span class="text-muted field-hint" id="settings-contribution-mode-hint" data-i18n="settings.contribution_mode_hint_auto">Auto: SwarmLLM adjusts automatically — hosting more model parts when needed, less when others have it covered. Stays within the cap below.</span>
+        <span class="text-muted field-hint" id="settings-contribution-mode-hint" data-i18n="settings.contribution_mode_hint_auto">Auto: TedLasso AI adjusts automatically — hosting more model parts when needed, less when others have it covered. Stays within the cap below.</span>
       </div>
       <div class="form-group">
         <label for="settings-contribution" id="settings-contribution-label" data-i18n="settings.contribution_label_cap">Upper Cap</label>
@@ -446,8 +446,8 @@
           <option value="moderate" selected data-i18n="setup.contrib_moderate">Moderate</option>
           <option value="maximum" data-i18n="setup.contrib_maximum">Maximum</option>
         </select>
-        <span class="text-muted field-hint" data-i18n="settings.contribution_hint">How much of your computer SwarmLLM may use to answer requests from the swarm.</span>
-        <span class="text-muted field-hint" data-i18n="settings.contribution_restart_note">Takes effect right away. Two things only change when SwarmLLM next starts: how many computers you connect to, and the processor cores a running model has already reserved.</span>
+        <span class="text-muted field-hint" data-i18n="settings.contribution_hint">How much of your computer TedLasso AI may use to answer requests from the swarm.</span>
+        <span class="text-muted field-hint" data-i18n="settings.contribution_restart_note">Takes effect right away. Two things only change when TedLasso AI next starts: how many computers you connect to, and the processor cores a running model has already reserved.</span>
       </div>
       <div class="form-group">
         <label for="settings-max-requests">
@@ -858,7 +858,7 @@
             <option value="moderate" data-i18n="setup.contrib_moderate">Moderate</option>
             <option value="maximum" data-i18n="setup.contrib_maximum">Maximum</option>
           </select>
-          <span class="text-muted field-hint" data-i18n="settings.contribution_hint">How much of your computer SwarmLLM may use to answer requests from the swarm.</span>
+          <span class="text-muted field-hint" data-i18n="settings.contribution_hint">How much of your computer TedLasso AI may use to answer requests from the swarm.</span>
         </div>
         <div class="form-group">
           <label for="device-settings-auto-shards" data-i18n="settings.auto_download">Auto-Download Models</label>
@@ -916,7 +916,7 @@
   <div class="modal-overlay hidden" id="welcome-modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
     <div class="modal welcome-modal">
       <div class="modal-header">
-        <h2 id="welcome-title" data-i18n="welcome.title">Welcome to SwarmLLM</h2>
+        <h2 id="welcome-title" data-i18n="welcome.title">Welcome to TedLasso AI</h2>
         <button class="btn btn-ghost btn-sm" id="btn-welcome-close" data-i18n-aria-label="welcome.close_aria" aria-label="Close welcome tour">&times;</button>
       </div>
       <p class="text-muted welcome-subtitle" data-i18n="welcome.subtitle">Here are the key things to know to get started.</p>
@@ -968,7 +968,7 @@
   <header class="app-header">
     <div class="header-left">
       <button class="hamburger-btn" id="hamburger-btn" data-i18n-aria-label="nav.toggle_sidebar" aria-label="Toggle sidebar" aria-expanded="false">&#9776;</button>
-      <div class="logo" id="logo" style="cursor:pointer"><img src="/static/icons/swarm.svg" width="20" height="20" alt="" aria-hidden="true" class="logo-icon">SwarmLLM</div>
+      <div class="logo" id="logo" style="cursor:pointer"><img src="/static/icons/swarm.svg" width="20" height="20" alt="" aria-hidden="true" class="logo-icon">TedLasso AI</div>
       <!-- Project identity clusters on the LEFT: what you are running, and
            where the people running it are. The node's own controls stay on the
            right. The version links to its release notes — a tester asked what
@@ -1123,7 +1123,7 @@
               <div class="cc-session-info" id="cc-session-info" style="display:none">
                 <span class="cc-state-dot"></span>
                 <span class="cc-dir-badge" id="cc-working-dir-label"></span>
-                <span class="cc-mcp-badge" id="cc-mcp-badge" style="display:none" data-i18n-title="claude_code.mcp_connected_tip" title="MCP connected to SwarmLLM">MCP</span>
+                <span class="cc-mcp-badge" id="cc-mcp-badge" style="display:none" data-i18n-title="claude_code.mcp_connected_tip" title="MCP connected to TedLasso AI">MCP</span>
               </div>
             </div>
             <!-- Slash command autocomplete -->
@@ -1166,7 +1166,7 @@
         <div class="dashboard-offline-cover" id="dashboard-offline-cover">
           <div class="cover-spinner"></div>
           <div class="cover-msg" data-i18n="dashboard.connecting">Connecting...</div>
-          <div class="cover-sub" data-i18n="dashboard.connecting_sub">Starting up SwarmLLM</div>
+          <div class="cover-sub" data-i18n="dashboard.connecting_sub">Starting up TedLasso AI</div>
         </div>
         <!-- Slave mode persistent top banner — shown on every page when device is linked -->
         <!-- Users can still use the full dashboard; inference charges go to the master -->
@@ -1218,7 +1218,7 @@
               <div class="stat-icon blue">&#9901;</div>
               <div class="stat-body">
                 <div><span class="stat-value" id="stat-peers">0</span><span class="stat-trend trend-flat" id="stat-peers-trend"></span></div>
-                <div class="stat-label"><span data-i18n="dashboard.stat_other_computers">Other computers</span> <span class="stat-help" data-i18n-title="stats.peers_help" title="Other computers running SwarmLLM that you're connected to">?</span> <span class="badge badge-purple lan-badge" id="lan-peer-badge" style="display:none">0 LAN</span></div>
+                <div class="stat-label"><span data-i18n="dashboard.stat_other_computers">Other computers</span> <span class="stat-help" data-i18n-title="stats.peers_help" title="Other computers running TedLasso AI that you're connected to">?</span> <span class="badge badge-purple lan-badge" id="lan-peer-badge" style="display:none">0 LAN</span></div>
                 <div class="stat-sparkline" id="stat-peers-spark"></div>
               </div>
             </div>
@@ -1289,7 +1289,7 @@
                     <span class="pulse-dot"></span>
                     <span class="mono" id="node-id" data-i18n-title="nav.node_id_title" title="Node ID">...</span>
                   </span>
-                  <button class="btn btn-ghost btn-sm btn-shutdown" id="btn-shutdown" data-i18n-title="nav.shutdown" title="Stop SwarmLLM" data-i18n-aria-label="nav.shutdown" aria-label="Stop SwarmLLM"><span aria-hidden="true">&#9211;</span> <span data-i18n="nav.shutdown_label">Stop</span></button>
+                  <button class="btn btn-ghost btn-sm btn-shutdown" id="btn-shutdown" data-i18n-title="nav.shutdown" title="Stop TedLasso AI" data-i18n-aria-label="nav.shutdown" aria-label="Stop TedLasso AI"><span aria-hidden="true">&#9211;</span> <span data-i18n="nav.shutdown_label">Stop</span></button>
                 </span>
               </div>
               <!-- Grouped by the device that does the work, not by the kind of
@@ -1326,7 +1326,7 @@
                   </div>
                 </div>
                 <!-- What this node is putting on the wire. Someone asking
-                     whether SwarmLLM is what is saturating their connection
+                     whether TedLasso AI is what is saturating their connection
                      had no way to find out from here, and was reduced to
                      stopping the daemon and diffing the interface counters
                      (2026-09-11 suggestion). Counted at the transport, so it
@@ -1441,7 +1441,7 @@
                   <button class="btn btn-sm" id="btn-share-network" data-i18n-title="nav.share_peer" title="Share your swarm peer address" data-i18n="nav.connect_node">Connect a computer</button>
                   <div class="share-popover" id="share-popover">
                     <label class="font-semibold mb-1" data-i18n="network.your_peer_address">Your Swarm Address</label>
-                    <div class="text-muted field-hint mb-1" data-i18n="network.share_desc">Share with other SwarmLLM users so your computers can discover each other on the network</div>
+                    <div class="text-muted field-hint mb-1" data-i18n="network.share_desc">Share with other TedLasso AI users so your computers can discover each other on the network</div>
                     <div class="flex gap-1 mb-2">
                       <input type="text" id="my-network-code" readonly class="form-control mono text-2xs flex-1" data-i18n-aria-label="network.my_address_aria" aria-label="Your peer address">
                       <button class="btn btn-sm" id="btn-copy-network-code" data-i18n-title="nav.copy_clipboard" title="Copy to clipboard" data-i18n="actions.copy">Copy</button>
@@ -1453,7 +1453,7 @@
                       <button class="btn btn-sm btn-primary" id="btn-join-network" data-i18n="setup.connect_btn">Connect</button>
                     </div>
                     <div class="text-muted mt-0" id="join-status"></div>
-                    <div class="text-muted text-2xs divider" data-i18n="network.not_devices">This connects you to the SwarmLLM network. To link your own devices, use the My Devices tab instead.</div>
+                    <div class="text-muted text-2xs divider" data-i18n="network.not_devices">This connects you to the TedLasso AI network. To link your own devices, use the My Devices tab instead.</div>
                   </div>
                 </span>
               </span>
@@ -1946,7 +1946,7 @@
             <div class="empty-icon text-2xl mb-2">&#128187;</div>
             <h2 class="mb-1" data-i18n="pool.title">My Devices</h2>
             <p class="text-muted" style="max-width:480px;margin:0 auto 20px" data-i18n="pool.description">Link your personal computers, laptops, and servers together. Inference across your own devices stays on your own hardware.</p>
-            <p class="text-muted text-sm" style="max-width:480px;margin:0 auto 20px" data-i18n="pool.not_network">This is different from the SwarmLLM network — linking devices groups your own hardware, while the network connects you with other people.</p>
+            <p class="text-muted text-sm" style="max-width:480px;margin:0 auto 20px" data-i18n="pool.not_network">This is different from the TedLasso AI network — linking devices groups your own hardware, while the network connects you with other people.</p>
             <p class="info-box info-box-warn" style="max-width:480px;margin:0 auto 12px" data-i18n="pool.personal_only">&#9888; Only link your own devices. A linked device shares its hardware with the main device and accepts work from it. Do not share invite codes with other users — this is for your personal machines only.</p>
 
             <div class="flex justify-center flex-wrap gap-2">

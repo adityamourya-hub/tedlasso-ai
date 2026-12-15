@@ -809,9 +809,9 @@ impl SelfUpdateBlocker {
         }
         if self.permission_denied {
             return format!(
-                "SwarmLLM cannot update itself because it does not have permission to write to \
+                "TedLasso AI cannot update itself because it does not have permission to write to \
                  the folder it is installed in ({}). Folders like /Applications and /usr/bin \
-                 need administrator rights. Move SwarmLLM to a folder you own — anywhere under \
+                 need administrator rights. Move TedLasso AI to a folder you own — anywhere under \
                  your home folder works, and nothing else needs changing — and it will update \
                  itself from then on. Otherwise download the new version and replace the file \
                  yourself.",
@@ -819,9 +819,9 @@ impl SelfUpdateBlocker {
             );
         }
         format!(
-            "SwarmLLM cannot write to the folder it is installed in ({}), so it cannot replace \
+            "TedLasso AI cannot write to the folder it is installed in ({}), so it cannot replace \
              its own binary: {}. Download the new version and replace the file yourself, or \
-             install SwarmLLM somewhere writable.",
+             install TedLasso AI somewhere writable.",
             self.install_dir.display(),
             self.reason
         )

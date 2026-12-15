@@ -7,7 +7,7 @@ use tokio::sync::RwLock;
 
 pub async fn run_update_command(check_only: bool) -> anyhow::Result<()> {
     println!(
-        "SwarmLLM {} — checking for updates...",
+        "TedLasso AI {} — checking for updates...",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -111,7 +111,7 @@ pub async fn run_update_command(check_only: bool) -> anyhow::Result<()> {
 /// needs no ceremony.
 async fn report_restart_needed(version: &str) {
     if !daemon_is_running().await {
-        println!("Start SwarmLLM when you're ready — it will come up on v{version}.");
+        println!("Start TedLasso AI when you're ready — it will come up on v{version}.");
         return;
     }
 
@@ -127,7 +127,7 @@ async fn report_restart_needed(version: &str) {
     println!("  ┌──────────────────────────────────────────────────────────────┐");
     println!("  │  RESTART REQUIRED                                            │");
     println!("  └──────────────────────────────────────────────────────────────┘");
-    println!("  SwarmLLM is still RUNNING the previous version. Replacing the");
+    println!("  TedLasso AI is still RUNNING the previous version. Replacing the");
     println!("  file does not change a process that already started, so this");
     println!("  node keeps serving the old build until you restart it:");
     println!();

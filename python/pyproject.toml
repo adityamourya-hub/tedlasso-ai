@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "swarmllm-client"
 version = "0.1.0"
-description = "Python client SDK for SwarmLLM — decentralized P2P LLM inference"
+description = "Python client SDK for TedLasso AI — decentralized P2P LLM inference"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"

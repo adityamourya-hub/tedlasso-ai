@@ -50,7 +50,7 @@ pub async fn run_bench(
     let model = discover_model(&client, &base, &api_key, model_override, data_dir, port).await?;
 
     if !json_output {
-        println!("SwarmLLM Benchmark");
+        println!("TedLasso AI Benchmark");
         println!("==================");
         println!("Model:       {model}");
         println!("Max tokens:  {max_tokens}");

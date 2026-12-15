@@ -1,10 +1,10 @@
 # Anthropic Messages API
 
-SwarmLLM provides a full Anthropic Messages API at `POST /v1/messages`, enabling it to serve as a drop-in backend for Claude Code and other Anthropic-compatible clients.
+TedLasso AI provides a full Anthropic Messages API at `POST /v1/messages`, enabling it to serve as a drop-in backend for Claude Code and other Anthropic-compatible clients.
 
 ## Claude Code Integration
 
-Use SwarmLLM as your Claude Code backend to access all models (local, network, and cloud) through a single endpoint:
+Use TedLasso AI as your Claude Code backend to access all models (local, network, and cloud) through a single endpoint:
 
 ```bash
 ANTHROPIC_BASE_URL=http://localhost:8800 ANTHROPIC_AUTH_TOKEN="$SWARMLLM_KEY" \
@@ -15,13 +15,13 @@ ANTHROPIC_BASE_URL=http://localhost:8800 ANTHROPIC_AUTH_TOKEN="$SWARMLLM_KEY" \
 
 | Variable | Description |
 |---|---|
-| `ANTHROPIC_BASE_URL` | Point to your SwarmLLM node (e.g., `http://localhost:8800`) |
+| `ANTHROPIC_BASE_URL` | Point to your TedLasso AI node (e.g., `http://localhost:8800`) |
 | `ANTHROPIC_AUTH_TOKEN` | Your node's API key (from Settings or `/api/admin/api-key`) |
 | `ANTHROPIC_MODEL` | Default model to use |
 
 The node accepts its key as `Authorization: Bearer <key>` or as `x-api-key: <key>`, which is what the Anthropic SDKs send.
 
-Claude Code's experimental **Code Mode** (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, v2.1.323+) does not run through SwarmLLM. It works only directly against Anthropic's API with Claude models, so with `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` set, Claude Code starts without it and the session makes one tool call at a time as usual.
+Claude Code's experimental **Code Mode** (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, v2.1.323+) does not run through TedLasso AI. It works only directly against Anthropic's API with Claude models, so with `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN` set, Claude Code starts without it and the session makes one tool call at a time as usual.
 
 ## POST /v1/messages
 
@@ -86,7 +86,7 @@ Messages can contain these content block types:
 }
 ```
 
-A reply SwarmLLM ran also names the computers that served it, as
+A reply TedLasso AI ran also names the computers that served it, as
 `"swarmllm": {"route": {...}}` in the body, or in the `message_delta` event of a
 streamed reply ([OpenAI-compatible API](openai.md) describes its fields). A reply
 a cloud provider wrote carries none.

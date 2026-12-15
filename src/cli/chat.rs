@@ -20,7 +20,7 @@ pub async fn run_chat(
 
     let model = discover_model(&client, &base, &api_key, model_override, data_dir, port).await?;
 
-    println!("SwarmLLM Chat — model: {model}");
+    println!("TedLasso AI Chat — model: {model}");
     println!("Type your message and press Enter. Type 'quit' or Ctrl-D to exit.\n");
 
     let mut messages: Vec<serde_json::Value> = Vec::new();

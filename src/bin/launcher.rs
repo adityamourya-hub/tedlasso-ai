@@ -29,7 +29,7 @@ fn main() {
     // Fall back to CPU binary if GPU binary is missing (e.g. partial install).
     if !binary_path.exists() && binary_name == "swarmllm-gpu.exe" {
         eprintln!(
-            "[SwarmLLM] {} not found, falling back to CPU binary",
+            "[TedLasso AI] {} not found, falling back to CPU binary",
             binary_path.display()
         );
         binary_path = exe_dir.join("swarmllm-cpu.exe");
@@ -37,7 +37,7 @@ fn main() {
 
     if !binary_path.exists() {
         eprintln!(
-            "[SwarmLLM] Could not find a SwarmLLM binary in {}. \
+            "[TedLasso AI] Could not find a TedLasso AI binary in {}. \
              Please reinstall.",
             exe_dir.display()
         );
@@ -51,7 +51,7 @@ fn main() {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(binary_name);
-    eprintln!("[SwarmLLM] {} — launching {}", reason, launching);
+    eprintln!("[TedLasso AI] {} — launching {}", reason, launching);
 
     let args: Vec<String> = env::args().skip(1).collect();
 
@@ -60,7 +60,7 @@ fn main() {
         .status()
         .unwrap_or_else(|e| {
             eprintln!(
-                "[SwarmLLM] Failed to launch {}: {}",
+                "[TedLasso AI] Failed to launch {}: {}",
                 binary_path.display(),
                 e
             );

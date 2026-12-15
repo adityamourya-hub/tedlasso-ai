@@ -4,7 +4,7 @@ You need at least one AI model before you can chat.
 
 ## Easiest path: use what the swarm already runs
 
-When SwarmLLM starts and connects to other computers, the Chat tab shows
+When TedLasso AI starts and connects to other computers, the Chat tab shows
 models you can use **without downloading anything**:
 
 - **"Available right now on the swarm"** — click one and a fresh chat opens.
@@ -96,7 +96,7 @@ much faster.
 
 ## On-Demand Loading
 
-You do not need to pre-load models into VRAM. When you send a request for a model whose parts are on disk but not loaded, SwarmLLM automatically loads the model on the fly. If VRAM is full, the least-recently-used model is evicted to make room. The first request to a cold model may take a few extra seconds while loading completes.
+You do not need to pre-load models into VRAM. When you send a request for a model whose parts are on disk but not loaded, TedLasso AI automatically loads the model on the fly. If VRAM is full, the least-recently-used model is evicted to make room. The first request to a cold model may take a few extra seconds while loading completes.
 
 ## Start Chatting
 
@@ -126,6 +126,6 @@ curl http://localhost:8800/v1/chat/completions \
 
 ## What Are Model Parts?
 
-Large AI models are split into smaller **parts** (called *shards* in settings and logs, ~512 MB each) so they can be spread across the network. Each part holds some of the model's layers. SwarmLLM handles this automatically — you just pick a model and download.
+Large AI models are split into smaller **parts** (called *shards* in settings and logs, ~512 MB each) so they can be spread across the network. Each part holds some of the model's layers. TedLasso AI handles this automatically — you just pick a model and download.
 
 A computer never needs every part of a model. When a model is split across computers, each one loads only the layers it's responsible for.

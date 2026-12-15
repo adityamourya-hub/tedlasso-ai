@@ -432,7 +432,7 @@ fn over_budget_notice(
         if owners_own {
             return (
                 "storage_disk_full_own_models",
-                "This computer's disk is nearly full, and most of the parts SwarmLLM holds on it \
+                "This computer's disk is nearly full, and most of the parts TedLasso AI holds on it \
                  belong to models you downloaded yourself, which it never removes on its own. \
                  Free up space on the disk, or remove a model you no longer need.",
                 remedy,
@@ -462,7 +462,7 @@ fn over_budget_notice(
         return (
             "storage_over_budget_own_models",
             "Storage is over your configured limit, and most of the parts it holds belong to \
-             models you downloaded yourself, which SwarmLLM never removes on its own. Raise the \
+             models you downloaded yourself, which TedLasso AI never removes on its own. Raise the \
              limit, or remove a model you no longer need.",
             remedy,
         );

@@ -38,7 +38,7 @@ rest use binary framing with length prefixes.
 
 ## Discovery Stack
 
-SwarmLLM uses 5 independent discovery layers:
+TedLasso AI uses 5 independent discovery layers:
 
 1. **mDNS** — Discovers LAN peers in seconds. Config: `enable_mdns = true`
 2. **Persistent Peer Cache** — Saves up to 200 peers every 5 min + on shutdown. Fastest reconnect.

@@ -1,6 +1,6 @@
 # Guessing Ahead
 
-SwarmLLM writes replies faster by guessing. Something cheap guesses the next
+TedLasso AI writes replies faster by guessing. Something cheap guesses the next
 few words, the model you asked checks all of them at once, and every guess the
 model agrees with is kept. **The reply is still the model's own**: a guess
 never puts a word in the reply that the model would not have chosen there. The
@@ -35,7 +35,7 @@ Say the reply so far is "The capital of France", and the guesser proposes
 written "The" where the guess said "It". One pass has added four words: "is
 Paris. The". A wrong guess costs a little time. It never costs a wrong word.
 
-How many tokens to guess is not fixed: SwarmLLM measures what a check and a
+How many tokens to guess is not fixed: TedLasso AI measures what a check and a
 guess actually cost on the computers involved and guesses as many as pay.
 
 ## Does it change the reply?
@@ -66,7 +66,7 @@ choice, never the guesser's.
 ### The conversation itself
 
 Replies often repeat what is already on the page: a function name, a quoted
-sentence, a list's pattern. SwarmLLM looks for the last few tokens earlier in
+sentence, a list's pattern. TedLasso AI looks for the last few tokens earlier in
 the prompt or the reply and guesses that what followed them then follows them
 again. Nothing is downloaded and no second model runs. It pays most where a
 reply copies from its input (summaries, editing code, answering from a
@@ -148,7 +148,7 @@ guesses more slowly, and the split slows with it.
 - **Computers side by side gain little.** Where the round trip is short there
   is little time to save, and guessing can cost more than it saves: on two
   computers side by side with the helper on a processor, it once made replies
-  six times slower. SwarmLLM now measures what each round costs, guesses
+  six times slower. TedLasso AI now measures what each round costs, guesses
   nothing where that does not pay, and leaves guessing out of requests on
   those same computers for the next ten minutes.
 - **On one computer with a graphics card** the card is already quick per token,

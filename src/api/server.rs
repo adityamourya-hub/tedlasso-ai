@@ -834,7 +834,7 @@ pub(crate) async fn bind_api_listeners(
         .await
         .map_err(|e| {
             anyhow::anyhow!(
-                "Failed to bind API server to port {port}: {e}\n  Is another SwarmLLM instance already running? Try: swarmllm status\n  Or start on a different port: swarmllm run --port <N>"
+                "Failed to bind API server to port {port}: {e}\n  Is another TedLasso AI instance already running? Try: swarmllm status\n  Or start on a different port: swarmllm run --port <N>"
             )
         })?;
     // The port bound (a test asks for any, 0).

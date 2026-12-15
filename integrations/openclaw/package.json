@@ -1,7 +1,7 @@
 {
   "name": "openclaw-plugin-swarmllm",
   "version": "0.1.0",
-  "description": "OpenClaw model provider plugin for SwarmLLM — free models from a peer-to-peer inference network on your own machine",
+  "description": "OpenClaw model provider plugin for TedLasso AI — free models from a peer-to-peer inference network on your own machine",
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "repository": {

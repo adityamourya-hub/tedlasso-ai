@@ -2,7 +2,7 @@
 name = "swarmllm-frontend"
 version = "0.2.0-alpha"
 edition = "2021"
-description = "Embedded frontend assets for SwarmLLM"
+description = "Embedded frontend assets for TedLasso AI"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/enapt/SwarmLLM"
 rust-version = "1.90"

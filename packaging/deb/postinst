@@ -33,9 +33,9 @@ if [ -d /run/systemd/system ]; then
     if [ -e /run/swarmllm/restart-after-upgrade ]; then
         rm -f /run/swarmllm/restart-after-upgrade
         systemctl start swarmllm 2>/dev/null || true
-        echo "SwarmLLM upgraded; service restarted."
+        echo "TedLasso AI upgraded; service restarted."
     elif [ -z "$2" ]; then
-        echo "SwarmLLM installed. Enable and start with:"
+        echo "TedLasso AI installed. Enable and start with:"
         echo "  sudo systemctl enable --now swarmllm"
     fi
 fi

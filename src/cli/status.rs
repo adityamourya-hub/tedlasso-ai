@@ -343,14 +343,14 @@ fn cpu_reason_in_words(tag: &str) -> String {
         "configured_cpu_only" => "configured to use the processor".to_string(),
         "gpu_too_old_for_this_build" => "graphics card too old for this build".to_string(),
         "gpu_stopped_responding" => {
-            "the graphics card stopped responding — restart SwarmLLM".to_string()
+            "the graphics card stopped responding — restart TedLasso AI".to_string()
         }
         "driver_not_answering" => {
             "the graphics driver is not answering (it may be resetting the card) — back on the card once it does"
                 .to_string()
         }
         "cuda_libraries_missing" => {
-            "NVIDIA's CUDA libraries are not installed — install them and restart SwarmLLM (the log names them)"
+            "NVIDIA's CUDA libraries are not installed — install them and restart TedLasso AI (the log names them)"
                 .to_string()
         }
         "weight_format_needs_the_processor" => {

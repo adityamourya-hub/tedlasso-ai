@@ -992,7 +992,7 @@ impl RamBudget {
         (
             self.live_headroom_mb,
             format!(
-                "{}; right now {} MB of memory is free and SwarmLLM uses at most \
+                "{}; right now {} MB of memory is free and TedLasso AI uses at most \
                  {FREE_RAM_HEADROOM_PCT}% of that ({} MB) so loading a model cannot push \
                  the machine into swap",
                 self.cap_source(),
@@ -3425,7 +3425,7 @@ mod footprint_tests {
         // reporter's second figure was a round 10500: 15000 MB free at boot).
         assert_eq!(b.live_headroom_mb, 10290);
         assert!(
-            note.starts_with("`resources.max_ram_mb` is 18000 MB; right now 14773 MB of memory is free and SwarmLLM uses at most 70% of that (10290 MB)"),
+            note.starts_with("`resources.max_ram_mb` is 18000 MB; right now 14773 MB of memory is free and TedLasso AI uses at most 70% of that (10290 MB)"),
             "{note}"
         );
         // Refused by the cap when the cap is what it hit.

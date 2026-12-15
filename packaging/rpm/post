@@ -19,7 +19,7 @@ fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || :
     if [ "$1" -eq 1 ]; then
-        echo "SwarmLLM installed. Enable and start with:"
+        echo "TedLasso AI installed. Enable and start with:"
         echo "  sudo systemctl enable --now swarmllm"
     fi
 fi

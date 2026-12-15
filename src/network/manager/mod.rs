@@ -891,7 +891,7 @@ fn listen_failure_message<E: std::fmt::Display + std::fmt::Debug>(
     if port_is_taken(transport, listen_ip, port) {
         format!(
             "Port {port} is already in use, so this node cannot start. \
-             Another SwarmLLM node is most likely already running — stop it first, \
+             Another TedLasso AI node is most likely already running — stop it first, \
              or start this one on a different port with `--port <number>`. \
              ({transport} listen failed: {detail})"
         )

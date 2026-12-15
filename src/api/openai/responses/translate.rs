@@ -660,7 +660,7 @@ fn collect_content_parts(parts: &[InputContentPart]) -> Result<MessageContent, S
             TypedInputContentPart::Audio { .. } => {
                 return Err(SwarmError::Validation(
                     "input_audio is not supported on /v1/responses yet. Audio input \
-                     requires a Whisper-class transcription model that SwarmLLM does \
+                     requires a Whisper-class transcription model that TedLasso AI does \
                      not currently expose."
                         .into(),
                 ));

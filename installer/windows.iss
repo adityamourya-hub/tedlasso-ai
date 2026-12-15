@@ -1,4 +1,4 @@
-; SwarmLLM Windows Installer
+; TedLasso AI Windows Installer
 ; Built with Inno Setup 6 — https://jrsoftware.org/isinfo.php
 ;
 ; Bundles three binaries + NVIDIA CUDA redist DLLs:
@@ -22,8 +22,8 @@
   #define BinDir "..\installer-bin"
 #endif
 
-#define AppName "SwarmLLM"
-#define AppPublisher "SwarmLLM"
+#define AppName "TedLasso AI"
+#define AppPublisher "TedLasso AI"
 #define AppURL "https://github.com/enapt/SwarmLLM"
 #define AppExeName "swarmllm.exe"
 #define AppDataDir "{userappdata}\SwarmLLM"
@@ -36,7 +36,7 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}/issues
 AppUpdatesURL={#AppURL}/releases
-DefaultDirName={autopf}\SwarmLLM
+DefaultDirName={autopf}\TedLasso AI
 DefaultGroupName={#AppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE-MIT
@@ -59,7 +59,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "addtopath"; Description: "Add SwarmLLM to PATH (recommended for command-line use)"; GroupDescription: "Additional options:"; Flags: checked
+Name: "addtopath"; Description: "Add TedLasso AI to PATH (recommended for command-line use)"; GroupDescription: "Additional options:"; Flags: checked
 
 [Files]
 ; Launcher — always runs, detects GPU and picks the right binary
@@ -87,10 +87,10 @@ Source: "{#BinDir}\nvrtc-builtins64_*.dll"; DestDir: "{app}"; Flags: ignoreversi
 Source: "{#BinDir}\NOTICE-NVIDIA-CUDA.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\SwarmLLM"; Filename: "{app}\{#AppExeName}"
-Name: "{group}\SwarmLLM Dashboard"; Filename: "{app}\{#AppExeName}"; Parameters: "run"; WorkingDir: "{app}"
+Name: "{group}\TedLasso AI"; Filename: "{app}\{#AppExeName}"
+Name: "{group}\TedLasso AI Dashboard"; Filename: "{app}\{#AppExeName}"; Parameters: "run"; WorkingDir: "{app}"
 Name: "{group}\{cm:UninstallProgram,{#AppName}}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\SwarmLLM"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\TedLasso AI"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Registry]
 ; Add to PATH if user selected that option
@@ -100,7 +100,7 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; \
 
 [Run]
 ; Offer to open the dashboard after install
-Filename: "{app}\{#AppExeName}"; Parameters: "run"; Description: "Launch SwarmLLM"; \
+Filename: "{app}\{#AppExeName}"; Parameters: "run"; Description: "Launch TedLasso AI"; \
   Flags: nowait postinstall skipifsilent; WorkingDir: "{app}"
 
 [UninstallDelete]
@@ -109,7 +109,7 @@ Type: dirifempty; Name: "{#AppDataDir}"
 
 [Messages]
 WelcomeLabel2=This will install [name/ver] on your computer.%n%n\
-SwarmLLM automatically selects the best backend for your hardware:%n%n\
+TedLasso AI automatically selects the best backend for your hardware:%n%n\
   NVIDIA GPU    GPU-accelerated (Vulkan + CUDA)%n\
   AMD / Intel   GPU-accelerated local inference (Vulkan)%n\
   No GPU        CPU fallback (works everywhere)%n%n\

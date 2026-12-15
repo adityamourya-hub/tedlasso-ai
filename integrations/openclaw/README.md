@@ -1,6 +1,6 @@
-# SwarmLLM provider for OpenClaw
+# TedLasso AI provider for OpenClaw
 
-Use the models a [SwarmLLM](https://github.com/enapt/SwarmLLM) node serves —
+Use the models a [TedLasso AI](https://github.com/enapt/SwarmLLM) node serves —
 local, or split across a peer-to-peer swarm — as a model provider in
 [OpenClaw](https://github.com/openclaw/openclaw). No per-token bill; the only
 cost is the hardware you already own.
@@ -8,7 +8,7 @@ cost is the hardware you already own.
 The plugin is built on the same OpenClaw SDK helper as the bundled vLLM and
 SGLang providers, so it gives you:
 
-- an entry in `openclaw onboard` / `openclaw configure` (**SwarmLLM** under
+- an entry in `openclaw onboard` / `openclaw configure` (**TedLasso AI** under
   "Peer-to-peer inference network"),
 - live model discovery from the node — `openclaw models list --refresh --provider swarmllm`
   shows what the swarm can serve you right now, with each model's real context
@@ -17,7 +17,7 @@ SGLang providers, so it gives you:
 
 ## Before you start: two things the node needs
 
-1. **A real access key.** SwarmLLM writes one to `api_key` in its data
+1. **A real access key.** TedLasso AI writes one to `api_key` in its data
    directory (also under *Settings → Access Token* in the dashboard). OpenClaw's
    "local marker" keys such as `ollama-local` send no `Authorization` header at
    all, and every `/v1` route on a node refuses a request without one.
@@ -39,10 +39,10 @@ SGLang providers, so it gives you:
    so with OpenClaw's `maxTokens` reserved for the reply the node must accept
    about 48k. Every turn adds its history and tool output.
 
-   SwarmLLM releases after 0.3.345 serve **65,536 tokens by default** (or the
+   TedLasso AI releases after 0.3.345 serve **65,536 tokens by default** (or the
    model's own limit, if smaller), so there is nothing to set. On 0.3.345 or
    older the default was 8192, which refuses that first turn; raise it in
-   SwarmLLM's `config.toml` and restart the node:
+   TedLasso AI's `config.toml` and restart the node:
 
    ```toml
    [inference]
@@ -70,7 +70,7 @@ OpenClaw asks you to accept the provider capability the plugin declares
 (`--accept-capabilities` accepts it up front, for scripts). An npm source is
 outside ClawHub's review, so OpenClaw installs it only with `--force`.
 
-From a checkout of the SwarmLLM repository instead (a local archive is outside
+From a checkout of the TedLasso AI repository instead (a local archive is outside
 ClawHub's review, so OpenClaw asks for `--force`):
 
 ```bash
@@ -83,7 +83,7 @@ openclaw plugins install npm-pack:/tmp/openclaw-plugin-swarmllm-0.1.0.tgz --forc
 Interactive:
 
 ```bash
-openclaw configure        # pick SwarmLLM, accept the default URL, paste or confirm the key, choose a model
+openclaw configure        # pick TedLasso AI, accept the default URL, paste or confirm the key, choose a model
 ```
 
 Non-interactive (it writes a provider block for the one model, with
@@ -158,7 +158,7 @@ model you name.
 
 ## What to expect
 
-Checked end to end with OpenClaw 2026.12.10 against a SwarmLLM node running on
+Checked end to end with OpenClaw 2026.12.10 against a TedLasso AI node running on
 its processor only, with 1-2B models and the context override above. Every
 command in this README worked as written: install from the package; discovery
 with each model's real window (66k); `agent exec` in a fresh state directory,
@@ -178,7 +178,7 @@ follow a prompt of that size; it rambles to the reply cap. Use the largest
 model the swarm offers you, keep `maxTokens` modest (4096 is a reasonable
 start), and expect a card with more memory, or a peer that has it, to be what
 makes the loop comfortable. The node-side work this points at is recorded in
-`docs/FUTURE_WORK.md` in the SwarmLLM repository.
+`docs/FUTURE_WORK.md` in the TedLasso AI repository.
 
 ## Which model?
 
@@ -255,7 +255,7 @@ npm run validate  # build + `clawhub package validate`
 ```
 
 The plugin is intentionally small: `src/index.ts` calls
-`defineSelfHostedOpenAICompatibleProvider` with SwarmLLM's defaults, adds a
+`defineSelfHostedOpenAICompatibleProvider` with TedLasso AI's defaults, adds a
 hint for unknown model refs, and answers OpenClaw's `prepareDynamicModel` hook
 by asking the node for a model the catalog does not hold, as OpenClaw's bundled
 llama.cpp and LM Studio providers do. Everything else — auth prompts,

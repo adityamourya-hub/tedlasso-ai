@@ -1,6 +1,6 @@
 # Getting Started
 
-SwarmLLM runs AI models on your own computer and, when a model is too big for one computer, lets computers team up over the internet to run it together. It is free and open source — no account, no subscription, no crypto.
+TedLasso AI runs AI models on your own computer and, when a model is too big for one computer, lets computers team up over the internet to run it together. It is free and open source — no account, no subscription, no crypto.
 
 > **Is it private? It depends on where the model runs.**
 >
@@ -12,7 +12,7 @@ SwarmLLM runs AI models on your own computer and, when a model is too big for on
 >   determined person running one of them could reconstruct your question.
 >   **Don't send anything sensitive through the public swarm.**
 > - **Private Mode** keeps your requests on your own linked devices — and,
->   unless you switch that off, other SwarmLLM computers on your local
+>   unless you switch that off, other TedLasso AI computers on your local
 >   network. Your computer still helps others with what it can spare. Set it
 >   up under **More → My Devices**.
 >
@@ -37,10 +37,10 @@ This guide walks you through installation, downloading your first model, and cha
 - At least 2 GB of free disk space (more for larger models)
 - An internet connection (for downloading models and connecting to other computers)
 
-**What leaving it running means.** While SwarmLLM is open, your computer
+**What leaving it running means.** While TedLasso AI is open, your computer
 shares what it can spare with the swarm. It doesn't notice when you're busy
 or gaming — set a **Resource Schedule** in the app to hold back at the times
-you choose, or close the SwarmLLM window. It also uses internet data every
+you choose, or close the TedLasso AI window. It also uses internet data every
 day just staying in touch with the swarm, and more while it shares model
 parts, so it is not a good fit for a capped connection. It doesn't start with
 your computer.
@@ -55,7 +55,7 @@ it; nothing is charged or paid by those counts.
 
 ## Chapters
 
-- [Installation](./getting-started/installation.md) — Download and run SwarmLLM on your computer
+- [Installation](./getting-started/installation.md) — Download and run TedLasso AI on your computer
 - [First Model](./getting-started/first-model.md) — Download and chat with your first AI model
 - [Joining the Network](./getting-started/joining-network.md) — How your computer finds others, and how to keep your requests on your own devices
 
@@ -64,7 +64,7 @@ it; nothing is charged or paid by those counts.
 On Windows, type `swarmllm.exe` instead of `./swarmllm`.
 
 ```bash
-./swarmllm run                  # Start SwarmLLM (default port 8800)
+./swarmllm run                  # Start TedLasso AI (default port 8800)
 ./swarmllm run -p 9000          # Start on a different port
 ./swarmllm run -v               # Start with more detailed logging
 ./swarmllm status               # Check that it is running and what it is doing

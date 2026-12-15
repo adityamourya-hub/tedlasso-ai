@@ -1,7 +1,7 @@
 [book]
-title = "SwarmLLM Documentation"
+title = "TedLasso AI Documentation"
 authors = ["SwarmLLM Contributors"]
-description = "Documentation for SwarmLLM — decentralized peer-to-peer LLM inference"
+description = "Documentation for TedLasso AI — decentralized peer-to-peer LLM inference"
 language = "en"
 src = "src"
 

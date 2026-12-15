@@ -516,7 +516,7 @@ pub async fn create_response(
                  this server. Only `function` tools are accepted; OpenAI-hosted \
                  tools (web_search, file_search, computer_use_preview, \
                  code_interpreter, image_generation, mcp, custom) require backing \
-                 infrastructure SwarmLLM does not run."
+                 infrastructure TedLasso AI does not run."
             ))));
         }
     }

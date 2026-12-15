@@ -1,6 +1,6 @@
 # Configuration
 
-SwarmLLM works out of the box with sensible defaults. This section covers customization.
+TedLasso AI works out of the box with sensible defaults. This section covers customization.
 
 ## Config Priority
 

@@ -1,12 +1,12 @@
-# SwarmLLM
+# TedLasso AI
 
-> **Run AI on your own computer. Run bigger AI together.** SwarmLLM is a free app that gives you a ChatGPT-style assistant running on your own computer. When a model is too big for one computer, computers running SwarmLLM team up over the internet and run it together, each doing part of the work. No account, no subscription, no ads, no crypto.
+> **Run AI on your own computer. Run bigger AI together.** TedLasso AI is a free app that gives you a ChatGPT-style assistant running on your own computer. When a model is too big for one computer, computers running TedLasso AI team up over the internet and run it together, each doing part of the work. No account, no subscription, no ads, no crypto.
 
 This site is the full user guide and reference. For source code, releases, and issues, head to [`enapt/SwarmLLM`](https://github.com/enapt/SwarmLLM).
 
 ## What you can do with it
 
-- **Chat with AI on your own computer** — start SwarmLLM and it opens in your browser at `localhost:8800`, shows which models fit your computer, and downloads the one you pick.
+- **Chat with AI on your own computer** — start TedLasso AI and it opens in your browser at `localhost:8800`, shows which models fit your computer, and downloads the one you pick.
 - **Use models too big for your computer** — computers in the swarm each hold some parts of a model and work through your question together. It is fastest when they are close to each other; across continents it works, but slowly. A 70-billion-parameter model (Llama 3.3 70B) has run this way across four home computers in Thailand, Australia and Italy, none of which could hold it alone — at 1.3-2 tokens a second, because they are continents apart. Fast giant models are the goal. No computer ever needs to download the whole model.
 - **Link your own devices** — put your laptop, desktop and home server into one private group and use them together.
 - **Plug it into the apps you already use** — an OpenAI-compatible API, the Anthropic Messages API (it works as a Claude Code backend), an MCP server with seven tools, and optional routing to 12 cloud providers with your own keys.
@@ -17,7 +17,7 @@ Speed depends on your hardware and the model; current measurements and the setti
 ## Where to go next
 
 <div class="next-steps">
-<a href="./getting-started.html"><strong>Getting Started →</strong><span>Install SwarmLLM, download your first model, send your first message.</span></a>
+<a href="./getting-started.html"><strong>Getting Started →</strong><span>Install TedLasso AI, download your first model, send your first message.</span></a>
 <a href="./getting-started/joining-network.html"><strong>Joining the Network →</strong><span>How your computer finds others, and how to keep your requests on your own devices.</span></a>
 <a href="./troubleshooting.html"><strong>Troubleshooting →</strong><span>Common problems, diagnostics, and how to file a useful bug report.</span></a>
 <a href="./architecture/overview.html"><strong>Architecture →</strong><span>Subsystems, network protocols, encryption model, scheduler design.</span></a>

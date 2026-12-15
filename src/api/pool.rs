@@ -381,7 +381,7 @@ pub async fn device_settings_put(
             "That computer is not connected to this one, so its settings were not changed.".into(),
         )),
         Asked::OlderVersion => Err(unavailable(
-            "That computer runs an older SwarmLLM that cannot take settings from here; \
+            "That computer runs an older TedLasso AI that cannot take settings from here; \
              update it first."
                 .into(),
         )),

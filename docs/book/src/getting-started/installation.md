@@ -29,10 +29,10 @@ Download the right file for your system from the [GitHub Releases page](https://
 > **Which NVIDIA cards get GPU acceleration?** RTX 30-series and newer (also
 > RTX 40, RTX 50, and the A/H data-centre cards). The RTX 20-series, GTX
 > 16-series and anything older are below the requirement of the FlashAttention
-> kernels SwarmLLM ships, which is what makes attention fast.
+> kernels TedLasso AI ships, which is what makes attention fast.
 >
 > **An older card is not a problem** — nothing breaks and there is nothing to
-> configure. SwarmLLM checks the card when it starts, tells you in the log and
+> configure. TedLasso AI checks the card when it starts, tells you in the log and
 > on the dashboard that it is using the processor instead, and carries on. The
 > models the swarm manages for you run through this CUDA path on every system.
 > The Windows graphics build also carries a Vulkan backend that works on any
@@ -66,7 +66,7 @@ update whose signature it cannot verify.
 1. Download `swarmllm-windows-x86_64-gpu.zip` if your PC has an NVIDIA graphics card (it bundles the NVIDIA libraries, so no CUDA Toolkit is needed), otherwise `swarmllm-windows-x86_64-cpu.zip` (works on every PC, including ones with AMD or Intel graphics).
 2. Right-click it and choose **Extract All** — running it from inside the zip view does not work.
 3. Double-click `swarmllm.exe` in the extracted folder. SmartScreen shows *"Windows protected your PC"* because the program is not code-signed yet: click **More info** > **Run anyway**.
-4. A console window opens: that is SwarmLLM running. Keep it open (minimising is fine) — closing it stops SwarmLLM. The dashboard opens in your browser.
+4. A console window opens: that is TedLasso AI running. Keep it open (minimising is fine) — closing it stops TedLasso AI. The dashboard opens in your browser.
 
 > **There is no `SwarmLLM-Setup.exe` at the moment.** The installer that
 > bundled both variants was dropped from the release build on 2026-04-22 and
@@ -83,7 +83,7 @@ cd Downloads\swarmllm-windows-x86_64-gpu
 Double-click the download in Finder to unpack it into a folder, keep that
 folder somewhere in your home folder (Documents or Downloads is fine), and
 double-click `swarmllm` inside it. A Terminal window opens — that is
-SwarmLLM running, so leave it open. Or from Terminal (the archive has no
+TedLasso AI running, so leave it open. Or from Terminal (the archive has no
 folder of its own, so unpack it into one):
 
 ```bash
@@ -93,7 +93,7 @@ cd ~/swarmllm
 ./swarmllm run
 ```
 
-> **Where you put it matters on a Mac.** Keep SwarmLLM in a folder you own — anywhere under your home folder, as in the commands above. Folders like `/Applications` need administrator rights, and SwarmLLM cannot then replace its own binary, so it will tell you an update is available and decline to install it. Nothing else about it changes; move the file and updates work by themselves.
+> **Where you put it matters on a Mac.** Keep TedLasso AI in a folder you own — anywhere under your home folder, as in the commands above. Folders like `/Applications` need administrator rights, and TedLasso AI cannot then replace its own binary, so it will tell you an update is available and decline to install it. Nothing else about it changes; move the file and updates work by themselves.
 
 > **First launch: "cannot be opened because it is from an unidentified developer."** The binaries are not yet signed with an Apple developer certificate, so Gatekeeper stops the first run of anything downloaded **in a browser**. Either open System Settings > Privacy & Security and click **Open Anyway**, or remove the quarantine flag the browser added:
 >
@@ -113,7 +113,7 @@ card or newer):
    **Allow executing file as program** — or in a terminal,
    `chmod +x ~/Downloads/swarmllm-linux-x86_64.AppImage`.
 2. Double-click it. It opens no window of its own: the dashboard opens in
-   your browser, and its **Stop** button switches SwarmLLM off. Run it from a
+   your browser, and its **Stop** button switches TedLasso AI off. Run it from a
    terminal instead to watch its log there.
 3. Leave the file in a folder you can write to (Downloads is fine): it
    updates itself by replacing the file and starting again.
@@ -141,7 +141,7 @@ cd ~/swarmllm
 > sudo apt install libcublas12 libcublaslt12 libcurand10 libnvrtc12
 > ```
 >
-> or install NVIDIA's CUDA Toolkit 12. Without them SwarmLLM still works: it
+> or install NVIDIA's CUDA Toolkit 12. Without them TedLasso AI still works: it
 > runs on the processor and its log says which library it could not find.
 > Restart it after installing them to use the card.
 
@@ -162,10 +162,10 @@ sudo systemctl enable --now swarmllm
 ```
 
 Red Hat Enterprise Linux 9 and the systems built from it (Rocky Linux 9,
-AlmaLinux 9) have an older core system library than SwarmLLM needs, so the
+AlmaLinux 9) have an older core system library than TedLasso AI needs, so the
 package refuses to install there; use [Docker](#docker) on those.
 
-Either way SwarmLLM runs as a background service that keeps its data in
+Either way TedLasso AI runs as a background service that keeps its data in
 `/var/lib/swarmllm` (the access token is in `/var/lib/swarmllm/api_key`). Commands such as
 `swarmllm status` find that folder by asking the running service; only the service and the
 administrator can read the token, so run them with `sudo` (`sudo swarmllm status`).
@@ -237,15 +237,14 @@ computer reaches the container from outside it — run
 Requires Rust 1.90+:
 
 ```bash
-cargo install --git https://github.com/enapt/SwarmLLM.git   # add --tag vX.Y.Z-alpha to pin a release
+cargo install --path . --locked
 swarmllm run
 ```
 
 ### Building from Source
 
 ```bash
-git clone https://github.com/enapt/SwarmLLM.git
-cd SwarmLLM
+# Run from the tedlasso-ai project folder
 cargo build --release
 ./target/release/swarmllm run
 ```

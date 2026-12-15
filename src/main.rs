@@ -13,7 +13,7 @@ use cli::pool::PoolAction;
 #[command(
     name = "swarmllm",
     version,
-    about = "Decentralized peer-to-peer LLM inference network"
+    about = "TedLasso AI — Decentralized peer-to-peer LLM inference network"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -74,7 +74,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the SwarmLLM daemon
+    /// Start the TedLasso AI daemon
     Run {
         /// Disable automatic update checking
         #[arg(long)]

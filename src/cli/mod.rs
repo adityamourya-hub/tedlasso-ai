@@ -181,7 +181,7 @@ fn choose_access(
             return Err(format!(
                 "the program answering on port {port} says its data is in {}, but it \
                  could not prove it holds the access key kept there, so the key was not sent.\n  \
-                 If you rotated the key, restart SwarmLLM. Otherwise another program may \
+                 If you rotated the key, restart TedLasso AI. Otherwise another program may \
                  be using port {port}: stop it, or name the folder with -d.",
                 dir.display()
             ))
@@ -260,7 +260,7 @@ fn read_key_file(data_dir: &std::path::Path) -> Result<Option<String>, String> {
         // running the CLI as a different user from the daemon.
         Err(e) => Err(format!(
             "cannot read {} ({e}).\n  \
-             The file is there but this user cannot open it — SwarmLLM is \
+             The file is there but this user cannot open it — TedLasso AI is \
              probably running as a different user.\n  \
              Check its owner and permissions, or run the command as that user{}.",
             key_path.display(),
@@ -277,7 +277,7 @@ fn read_key_file(data_dir: &std::path::Path) -> Result<Option<String>, String> {
 pub(crate) fn bail_if_no_api_key(api_key: &str, data_dir: &std::path::Path) -> anyhow::Result<()> {
     if api_key.is_empty() {
         anyhow::bail!(
-            "SwarmLLM is not running (no API key at {}).\n  Start the daemon first: swarmllm run",
+            "TedLasso AI is not running (no API key at {}).\n  Start the daemon first: swarmllm run",
             data_dir.join("api_key").display()
         );
     }
@@ -287,7 +287,7 @@ pub(crate) fn bail_if_no_api_key(api_key: &str, data_dir: &std::path::Path) -> a
 /// Print the canonical "daemon unreachable on port N" guidance and
 /// `exit(1)`. Shared by CLI commands that print errors instead of bailing.
 pub(crate) fn exit_daemon_unreachable(port: u16) -> ! {
-    eprintln!("Error: SwarmLLM daemon is not running on port {port}.");
+    eprintln!("Error: TedLasso AI daemon is not running on port {port}.");
     eprintln!("  Start it: swarmllm run");
     eprintln!("  Or if it's on a different port: --port <N> or set SWARMLLM_NODE_LISTEN_PORT");
     std::process::exit(1);

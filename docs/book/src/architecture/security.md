@@ -2,7 +2,7 @@
 
 ## Two Operator-Facing Encryption Layers
 
-SwarmLLM ships with two distinct encryption layers that solve different
+TedLasso AI ships with two distinct encryption layers that solve different
 problems. The first is on by default; the second ("Start and finish on this
 computer") is opt-in, and can be set to switch on by itself for any model
 whose first and last shard this node holds
@@ -182,7 +182,7 @@ All intermediate nodes see hidden-state activation tensors (floating-point matri
 
 **Treat a remote node doing work on your request as able to read it.** Truly hiding a prompt from the computer that processes it needs encrypted computation (homomorphic encryption or multi-party computation), which is currently about three orders of magnitude too slow to use here.
 
-**What SwarmLLM does, and what each measure protects:**
+**What TedLasso AI does, and what each measure protects:**
 1. Encryption in transit — every peer connection is encrypted (Noise / TLS), and activation forwards are additionally sealed with ChaCha20-Poly1305 (Tier 1). This stops **eavesdroppers on the network**, not the nodes doing the work.
 2. `local_embedding_privacy: true` — no token IDs leave your machine. The first remote node receives the embedding output instead, which it can reverse exactly, so this does not keep the prompt from that node.
 3. **Private Mode** — the only setting that keeps a request away from strangers' machines: your requests are served by your own devices (and, optionally, your local network) only.
@@ -274,7 +274,7 @@ to the nodes asking them for work survives any fork of the asking side.
 
 ### A fork run as a private swarm
 
-SwarmLLM is Apache-2.0: anyone can build it, change it and run it as a private
+TedLasso AI is Apache-2.0: anyone can build it, change it and run it as a private
 network — on machines they control, or on machines they do not, the way
 legitimate mining software ends up on botnets. No code in the official build
 can prevent that. What the project can do is keep the official build easy to

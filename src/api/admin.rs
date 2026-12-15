@@ -796,7 +796,7 @@ pub async fn diagnostics(
     let ss = &state.shared_state;
     let mut out = String::new();
 
-    let _ = writeln!(out, "SwarmLLM diagnostics");
+    let _ = writeln!(out, "TedLasso AI diagnostics");
     let _ = writeln!(out, "version: {}", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(out, "node:    {}", ss.identity.node_id());
 

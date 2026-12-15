@@ -237,7 +237,7 @@ impl ModelExecutor {
         {
             return Err(SwarmError::Validation(format!(
                 "This build cannot load a whole model file directly ({}). It runs models \
-                 in shards instead, which is how SwarmLLM shares them across machines — \
+                 in shards instead, which is how TedLasso AI shares them across machines — \
                  add the model from the dashboard, or with `swarmllm get-model`, rather \
                  than passing `-m`. (A GPU build can load a file directly; this one \
                  cannot, and will not pretend to.)",
@@ -702,7 +702,7 @@ impl ModelExecutor {
     where
         F: FnMut(&str) -> bool,
     {
-        let response = "Hello! I'm SwarmLLM, a decentralized inference node. \
+        let response = "Hello! I'm TedLasso AI, a decentralized inference node. \
                         The model executor is running in stub mode. \
                         Once a GGUF model is loaded with the 'llama' feature enabled, \
                         this will produce real model outputs.";

@@ -1,6 +1,6 @@
 # Tailscale & WAN Access
 
-SwarmLLM works over any IP-routable network, including VPN overlays like [Tailscale](https://tailscale.com), WireGuard, and ZeroTier. This guide covers how to access your node remotely and connect peers across the internet.
+TedLasso AI works over any IP-routable network, including VPN overlays like [Tailscale](https://tailscale.com), WireGuard, and ZeroTier. This guide covers how to access your node remotely and connect peers across the internet.
 
 ## Use Cases
 
@@ -27,14 +27,14 @@ tailscale up
 
 Each machine gets a stable `100.x.x.x` IP address on the Tailscale network.
 
-### 2. Start SwarmLLM normally
+### 2. Start TedLasso AI normally
 
 ```bash
 # On each machine — no special flags needed
 ./swarmllm run
 ```
 
-SwarmLLM binds to `0.0.0.0` by default, which includes the Tailscale interface.
+TedLasso AI binds to `0.0.0.0` by default, which includes the Tailscale interface.
 
 ### 3. Connect peers via bootstrap
 
@@ -111,7 +111,7 @@ sudo ufw deny 8800/tcp
 ```
 
 **Do not put `tailscale serve` or Funnel in front of the node.** They connect
-to it over loopback, and SwarmLLM treats a loopback connection as the person
+to it over loopback, and TedLasso AI treats a loopback connection as the person
 at the machine: v0.3.200 and earlier hand that connection the dashboard's API
 key — with Funnel, that is anyone on the internet. Later versions refuse it to
 any request carrying Tailscale's `Tailscale-User-Login` or `X-Forwarded-*`
@@ -122,7 +122,7 @@ headers, but reaching the node directly over the tailnet needs no proxy at all.
 The same approach works with any VPN overlay:
 
 1. Install the VPN on all machines
-2. Start SwarmLLM with default config (`listen_address = "0.0.0.0"`)
+2. Start TedLasso AI with default config (`listen_address = "0.0.0.0"`)
 3. Use the VPN IP as a bootstrap peer address
 4. Disable mDNS if peers aren't on the same physical LAN
 
@@ -145,7 +145,7 @@ source address of the request:
 | Private / LAN address | Only with `api.dashboard_trust_lan = true` |
 | Anything else | No — paste the key instead |
 
-So if SwarmLLM runs on a machine that has joined your tailnet, browsing to
+So if TedLasso AI runs on a machine that has joined your tailnet, browsing to
 `http://100.x.x.x:8800` from another device on the tailnet just works, with no
 configuration. Set `api.dashboard_trust_overlay = false` to turn that off — worth
 doing if you share the tailnet with people you would not give admin access to.
@@ -157,7 +157,7 @@ overlay address too, which an ISP's CGNAT segment does not give it.
 ### If you reach the node through a subnet router
 
 **A subnet router masquerades by default.** If Tailscale runs on a Proxmox host
-(or any gateway) and advertises the subnet a SwarmLLM container sits on, the
+(or any gateway) and advertises the subnet a TedLasso AI container sits on, the
 container does not see your device's `100.x` address — it sees the *router's*
 private address, which is indistinguishable from any other LAN client. The same
 is true of a container port publish or any NAT hop.
@@ -165,7 +165,7 @@ is true of a container port publish or any NAT hop.
 Two ways through, in order of preference:
 
 1. **Unlock the dashboard once with the key.** The page will say it wasn't given
-   a key and offer a box to paste one. The key is printed when SwarmLLM starts
+   a key and offer a box to paste one. The key is printed when TedLasso AI starts
    and stored in the `api_key` file in its data directory — read it from inside
    the container. It's remembered per node, so this is a one-time step per
    browser.
@@ -189,7 +189,7 @@ accept the API key as a Bearer token from any address.
 
 ## Troubleshooting
 
-**Dashboard loads but nothing saves (setup wizard's "Start SwarmLLM" appears to
+**Dashboard loads but nothing saves (setup wizard's "Start TedLasso AI" appears to
 do nothing):** every admin call is returning 401 because the page was never given
 a key. The banner at the top of the page names the address the daemon actually
 saw for you — which behind a NAT or subnet router is *not* the address in your
@@ -203,7 +203,7 @@ browser's address bar — and offers the paste box. See the section above.
 
 **Slow inference across WAN:**
 - Pipeline parallelism (splitting layers across nodes) works best on low-latency links (<50ms)
-- Tensor parallelism requires LAN-like latency (<5ms round trip) — increase `tp_max_latency_ms` or let SwarmLLM use pipeline mode instead
+- Tensor parallelism requires LAN-like latency (<5ms round trip) — increase `tp_max_latency_ms` or let TedLasso AI use pipeline mode instead
 - Consider having each site run its own models for local inference, with the swarm as fallback
 
 **Stale peer cache after IP change:**

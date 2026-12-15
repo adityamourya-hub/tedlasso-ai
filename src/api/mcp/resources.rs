@@ -12,7 +12,7 @@ pub(super) fn handle_resources_list(id: Option<Value>) -> JsonRpcResponse {
                 {
                     "uri": "swarmllm://status",
                     "name": "Node Status",
-                    "description": "Current SwarmLLM node status including loaded models and peer count",
+                    "description": "Current TedLasso AI node status including loaded models and peer count",
                     "mimeType": "application/json"
                 },
                 {

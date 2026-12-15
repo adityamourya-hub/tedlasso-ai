@@ -3100,9 +3100,9 @@ impl HealthMonitor {
              under WSL, so inbound can be dropped silently while the node looks healthy \
              from the inside. If other machines report they cannot reach this one, run \
              this once in an Administrator PowerShell: \
-             New-NetFirewallRule -DisplayName 'SwarmLLM P2P TCP' -Direction Inbound \
+             New-NetFirewallRule -DisplayName 'TedLasso AI P2P TCP' -Direction Inbound \
              -Protocol TCP -LocalPort {} -Action Allow ; \
-             New-NetFirewallRule -DisplayName 'SwarmLLM P2P QUIC' -Direction Inbound \
+             New-NetFirewallRule -DisplayName 'TedLasso AI P2P QUIC' -Direction Inbound \
              -Protocol UDP -LocalPort {} -Action Allow",
             tcp_port,
             port

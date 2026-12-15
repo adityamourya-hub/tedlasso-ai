@@ -1,6 +1,6 @@
 # Monitoring with Grafana
 
-SwarmLLM ships with a pre-built Grafana dashboard and Prometheus configuration in the `monitoring/` directory.
+TedLasso AI ships with a pre-built Grafana dashboard and Prometheus configuration in the `monitoring/` directory.
 
 ## Quick Start
 
@@ -11,7 +11,7 @@ docker compose up -d
 ```
 
 This starts:
-- **Prometheus** at `http://localhost:9090` — scrapes SwarmLLM metrics
+- **Prometheus** at `http://localhost:9090` — scrapes TedLasso AI metrics
 - **Grafana** at `http://localhost:3000` — visualizes metrics (log in with the
   user and password in `.env`; compose refuses to start without them)
 
@@ -20,7 +20,7 @@ This starts:
 > currently shows empty panels. Until that is fixed, run Prometheus directly on
 > the machine that runs the node (see Manual Setup below).
 
-The SwarmLLM dashboard is auto-provisioned on first start.
+The TedLasso AI dashboard is auto-provisioned on first start.
 
 ## Dashboard Panels
 
@@ -85,7 +85,7 @@ scrape_configs:
 
 ## Multi-Node Monitoring
 
-For monitoring multiple SwarmLLM nodes, add all targets. Every node has its
+For monitoring multiple TedLasso AI nodes, add all targets. Every node has its
 own API key, so a Prometheus scraping several nodes from elsewhere needs one
 scrape job per node, each with that node's `credentials_file` (see above):
 
@@ -122,7 +122,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "SwarmLLM node has no connected peers"
+          summary: "TedLasso AI node has no connected peers"
 
       # More than 1% of requests slower than 10 s, i.e. p99 > 10 s.
       - alert: HighInferenceLatency

@@ -439,7 +439,7 @@ fn storage_full_notice(limited_by: &super::StorageLimit) -> (&'static str, &'sta
         return (
             "disk_full_part_wanted",
             "This computer's disk is nearly full, and the network wants it to hold part of a \
-             model people are asking for. Where it can, SwarmLLM makes room by removing copies \
+             model people are asking for. Where it can, TedLasso AI makes room by removing copies \
              of models fewer people use that other computers also hold. Models you downloaded \
              yourself are kept. Freeing space on the disk lets it hold more.",
         );
@@ -447,7 +447,7 @@ fn storage_full_notice(limited_by: &super::StorageLimit) -> (&'static str, &'sta
     (
         "storage_full_part_wanted",
         "Storage is at its limit, and the network wants this computer to hold part of a model \
-         people are asking for. Where it can, SwarmLLM makes room by removing copies of models \
+         people are asking for. Where it can, TedLasso AI makes room by removing copies of models \
          fewer people use that other computers also hold. Models you downloaded yourself are \
          kept. Raising the storage limits in Settings lets it hold more.",
     )

@@ -331,7 +331,7 @@ impl NetworkManager {
                     %peer_id,
                     protocol_version = %info.protocol_version,
                     agent = %info.agent_version,
-                    "Ignoring a peer that does not speak SwarmLLM — it completed \
+                    "Ignoring a peer that does not speak TedLasso AI — it completed \
                      libp2p Identify, which every libp2p node does, but advertises \
                      no /swarmllm/ protocol"
                 );

@@ -58,10 +58,10 @@ function registerProvider(): ProviderPlugin {
 }
 
 describe("swarmllm provider registration", () => {
-  it("registers under the id OpenClaw model refs use, with SwarmLLM's defaults", () => {
+  it("registers under the id OpenClaw model refs use, with TedLasso AI's defaults", () => {
     const provider = registerProvider();
     expect(provider.id).toBe("swarmllm");
-    expect(provider.label).toBe("SwarmLLM");
+    expect(provider.label).toBe("TedLasso AI");
     expect(provider.envVars).toEqual([SWARMLLM_DEFAULT_API_KEY_ENV_VAR]);
     expect(provider.auth?.map((method) => method.id)).toEqual(["custom"]);
     expect(provider.wizard?.setup?.choiceId).toBe("swarmllm");
@@ -131,7 +131,7 @@ describe("swarmllm provider registration", () => {
   });
 });
 
-describe("model discovery against a SwarmLLM node", () => {
+describe("model discovery against a TedLasso AI node", () => {
   let server: Server;
   let baseUrl: string;
   const seenAuthorization: Array<string | undefined> = [];
@@ -165,7 +165,7 @@ describe("model discovery against a SwarmLLM node", () => {
     const models = await discoverOpenAICompatibleLocalModels({
       baseUrl,
       apiKey: FIXTURE_KEY,
-      label: "SwarmLLM",
+      label: "TedLasso AI",
       discoverRuntimeContext: false,
       env: {},
     });
@@ -220,7 +220,7 @@ describe("model discovery against a SwarmLLM node", () => {
     const models = await discoverOpenAICompatibleLocalModels({
       baseUrl,
       apiKey: "ollama-local",
-      label: "SwarmLLM",
+      label: "TedLasso AI",
       discoverRuntimeContext: false,
       env: {},
     });

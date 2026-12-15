@@ -1,4 +1,8 @@
-# SwarmLLM
+# TedLasso AI
+
+TedLasso AI is a local fork of [SwarmLLM](https://github.com/enapt/SwarmLLM). Run `cargo run --locked -- run` from this folder with Rust 1.90 or newer. The command name, configuration, and network protocol remain compatible with SwarmLLM.
+
+The release links, benchmarks, screenshots, and community resources below come from upstream. Installing an upstream update replaces this fork with SwarmLLM.
 
 [![Release](https://img.shields.io/github/v/release/enapt/SwarmLLM?include_prereleases&label=release)](https://github.com/enapt/SwarmLLM/releases)
 [![Discord](https://img.shields.io/badge/discord-join%20chat-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/nq9be3u828)
@@ -26,7 +30,7 @@ Qwen, Gemma, gpt-oss, Mistral and more) on your Windows, Mac or Linux computer.
   Code on open models, with no per-token bill. ([How](#use-it-as-an-api))
 <!-- headline:end -->
 
-**Download it for your computer:**
+**Upstream SwarmLLM downloads**
 
 | Windows | Mac | Linux |
 |---|---|---|
@@ -37,7 +41,7 @@ Not sure about your graphics card? Take **"Any other"**: it runs on any computer
 Then open it, pick a model and chat — [step by step below](#get-started). Docker, `.deb`/`.rpm` and
 downloads for older computers are on the [release page](https://github.com/enapt/SwarmLLM/releases/latest).
 
-![The SwarmLLM chat: two everyday questions, each answered by Llama 3.2 3B on this computer in about a second](docs/images/chat.png)
+![The TedLasso AI chat: two everyday questions, each answered by Llama 3.2 3B on this computer in about a second](docs/images/chat.png)
 
 **Building something?** The same install is a drop-in API on `localhost:8800`:
 chat completions, the Responses API, Anthropic Messages, embeddings,
@@ -91,8 +95,8 @@ More in [Use it as an API](#use-it-as-an-api).
    shows a blue box saying *"Windows protected your PC"*, click **More info**,
    then **Run anyway** — it says that about programs from small projects that
    aren't registered with Microsoft yet.
-3. A black window with scrolling text appears: that *is* SwarmLLM. **Leave it
-   open** (minimising is fine) — closing it switches SwarmLLM off. The app
+3. A black window with scrolling text appears: that *is* TedLasso AI. **Leave it
+   open** (minimising is fine) — closing it switches TedLasso AI off. The app
    opens in your web browser by itself.
 
 </details>
@@ -106,7 +110,7 @@ More in [Use it as an API](#use-it-as-an-api).
 2. Double-click **`swarmllm`**. macOS blocks the first launch because the app
    isn't registered with Apple yet: open **System Settings → Privacy &
    Security**, click **Open Anyway**, and double-click it again.
-3. A Terminal window opens — that's SwarmLLM running, so leave it open. The
+3. A Terminal window opens — that's TedLasso AI running, so leave it open. The
    app appears in your web browser.
 
 </details>
@@ -118,7 +122,7 @@ More in [Use it as an API](#use-it-as-an-api).
    Permissions** and tick **Allow executing file as program** (or run
    `chmod +x` on it in a terminal).
 2. Double-click it. It has no window of its own: the app opens in your web
-   browser by itself, and its **Stop** button switches SwarmLLM off. Keep the
+   browser by itself, and its **Stop** button switches TedLasso AI off. Keep the
    file where you can change it, such as **Downloads**: it updates itself by
    replacing that file.
 
@@ -152,7 +156,7 @@ browser doesn't open by itself, type `localhost:8800` into its address bar.
 
 ![The Models tab: search for a model, see its size and whether it runs on your computer, and download it](docs/images/models.png)
 
-**Then leave it running, and tell someone near you.** While SwarmLLM is open,
+**Then leave it running, and tell someone near you.** While TedLasso AI is open,
 your computer helps the swarm with what it can spare, and every computer nearby
 makes bigger models faster for everyone around it —
 [here's why](#help-build-the-swarm). Keep automatic updates on (they are unless
@@ -165,7 +169,7 @@ swarm until it updates.
   runs entirely on your computer: the conversation doesn't leave it, and
   there's no company on the other end. ([Is it private?](#is-it-private))
 - **A free coding assistant.** Point Claude Code, Continue, Cline or another
-  coding tool at SwarmLLM and use an open coding model, with no per-token bill.
+  coding tool at TedLasso AI and use an open coding model, with no per-token bill.
   ([How](#for-developers))
 - **Models too big for your computer.** Computers in the swarm each hold part
   of a bigger model and answer together — 27- to 70-billion-parameter models
@@ -179,8 +183,8 @@ swarm until it updates.
   adds its room to the swarm.
 - **Your own apps, agents and smart home.** Anything that works with OpenAI's
   or Anthropic's API — chat apps, agent frameworks, Home Assistant, OpenClaw —
-  can use SwarmLLM instead.
-- **Helping others.** While SwarmLLM is open, your computer keeps parts of
+  can use TedLasso AI instead.
+- **Helping others.** While TedLasso AI is open, your computer keeps parts of
   popular models and helps answer other people's questions, like seeding a
   torrent. There's no payment and no token; what you get back is the swarm
   itself: every model it can run, you can use.
@@ -188,11 +192,11 @@ swarm until it updates.
 The app comes in 21 languages, works on a phone, and shows which model gave
 each answer and how long it took.
 
-![The Dashboard: whether you're connected, what the swarm can run right now, and how much of your computer SwarmLLM is using](docs/images/dashboard.png)
+![The Dashboard: whether you're connected, what the swarm can run right now, and how much of your computer TedLasso AI is using](docs/images/dashboard.png)
 
 ## How it works
 
-An AI model is built from a stack of layers. SwarmLLM cuts a model into parts,
+An AI model is built from a stack of layers. TedLasso AI cuts a model into parts,
 and each computer in a team holds a few of them. Your question is passed from
 one computer to the next like a baton in a relay race — each does its share of
 the work, and the answer comes back to you. (If you know BitTorrent: it's that
@@ -209,7 +213,7 @@ idea, applied to running AI instead of sharing files.)
   parts it has room for, within limits you set — or every part, if the model
   fits and you want to run it yourself.
 - **Every part is checked.** Model parts are verified when they arrive and
-  each time SwarmLLM starts, so a bad copy is caught and replaced.
+  each time TedLasso AI starts, so a bad copy is caught and replaced.
 
 ## Under the hood
 
@@ -332,7 +336,7 @@ It depends on where the model runs, so here's the straight answer:
   what you wrote, so it is a real improvement but not a guarantee, and replies
   get slower.
 - **Private Mode** keeps your questions on your own linked devices and, by
-  default, on other SwarmLLM computers it treats as local: any on your network,
+  default, on other TedLasso AI computers it treats as local: any on your network,
   or any that answer in under about 2.5 milliseconds. In a shared building or on a fast
   city network that can include strangers — `private_mode_allow_lan = false` in
   the config file turns that part off. Your computer still helps others with
@@ -354,7 +358,7 @@ faster.
 So the swarm needs **more computers, and enough of them close together.** No
 amount of code can do that part — only people can.
 
-![The network map, lighting up the countries with SwarmLLM computers online](docs/images/network-map.png)
+![The network map, lighting up the countries with TedLasso AI computers online](docs/images/network-map.png)
 
 - **Install it, leave it running, and bring someone near you** — a friend
   across town, a housemate, your office. They don't need to set anything up:
@@ -371,7 +375,7 @@ teams up computers further away.
 
 **The common first-run problems:**
 
-- **The browser didn't open.** With SwarmLLM's window open, go to
+- **The browser didn't open.** With TedLasso AI's window open, go to
   `localhost:8800` in your browser.
 - **Windows or macOS won't start it.** Both warn about apps that aren't
   registered with Microsoft or Apple yet; [Get started](#get-started) shows the
@@ -411,7 +415,7 @@ can see a computer that only takes. Those counts are what your own computer
 saw, and nothing is charged or paid by them.
 
 **How is this different from Ollama or LM Studio?** They run AI on one
-computer, and they're great at it. SwarmLLM does that too — and also lets
+computer, and they're great at it. TedLasso AI does that too — and also lets
 computers pool together, your own devices or the public swarm, to run models
 one machine can't hold. ([How it compares with Petals, exo and
 others](https://enapt.github.io/SwarmLLM/comparison.html).)
@@ -424,9 +428,9 @@ processor for now — slower than a PC with a gaming card, but a MacBook Air run
 the smaller models.
 
 **Will it slow my computer down?** It can, while it's answering someone.
-SwarmLLM keeps a slice of your graphics card free and fits around whatever
+TedLasso AI keeps a slice of your graphics card free and fits around whatever
 memory other programs are already using, but it doesn't know when you're
-gaming or busy. If something feels slower, close the SwarmLLM window while
+gaming or busy. If something feels slower, close the TedLasso AI window while
 you play, pick a lighter contribution level in Settings, or set a
 **Resource Schedule** so it holds back at the times you choose. The download
 from the release page runs only while its window is open; the `.deb`/`.rpm`
@@ -442,18 +446,18 @@ phone's hotspot) it pauses its own downloads and its work for others — or you
 can tell it to pause them always.
 <!-- idle traffic measured on v0.3.300: total less parts, inference and relay, 10-min samples 15-45 min after a start: in 6.9-9.8, out 5.3-15.2 MB/h; and on main 2026-11-19 over 18.9 min ~30 min after a start: in 14.0, out 11.3 MB/h; seven computers connected. Over half the upload is forwarding other computers' gossip and answering their DHT lookups (FUTURE_WORK #91 (2n)) -->
 
-**How much disk space?** SwarmLLM keeps what it stores within a disk limit —
+**How much disk space?** TedLasso AI keeps what it stores within a disk limit —
 50 GB by default — which you can change in Settings. Whatever the limit, it
 always leaves at least a tenth of your disk free.
 
 **Is it a virus?** No. Every line of the program is public for anyone to
-inspect, and SwarmLLM's automatic updates only install releases signed by the
+inspect, and TedLasso AI's automatic updates only install releases signed by the
 project. Windows and macOS warn you the first time only because the app isn't
 registered with Microsoft or Apple yet — common for small free projects. Other
 computers in the swarm can never run programs on yours: they only exchange
 parts of AI models and the numbers the AI works with.
 
-**How do I remove it?** Close the SwarmLLM window, then delete the folder you
+**How do I remove it?** Close the TedLasso AI window, then delete the folder you
 unpacked and the folder where it keeps models: `%APPDATA%\swarmllm` on Windows,
 `~/Library/Application Support/swarmllm` on a Mac, `~/.local/share/swarmllm`
 on Linux.
@@ -496,7 +500,7 @@ ANTHROPIC_BASE_URL=http://localhost:8800 ANTHROPIC_AUTH_TOKEN="$SWARMLLM_KEY" \
 
 **Works with the tools you already use.** Any app that takes an
 OpenAI-compatible address — for example Open WebUI, LibreChat, Continue, Cline
-or Home Assistant — can use SwarmLLM: give it `http://localhost:8800/v1` and
+or Home Assistant — can use TedLasso AI: give it `http://localhost:8800/v1` and
 the key. Anthropic clients like Claude Code take `http://localhost:8800`, as
 above.
 
@@ -508,7 +512,7 @@ your computer runs; a part running on another computer follows that computer's
 own setting, and the swarm routes around one that is set too short.
 
 - **[API reference](https://enapt.github.io/SwarmLLM/api/openai.html)** — OpenAI, Anthropic, Responses and MCP
-- **[Claude Code](https://enapt.github.io/SwarmLLM/api/anthropic.html)**, **[OpenClaw](integrations/openclaw/)** (a plugin that adds SwarmLLM to OpenClaw's setup wizard) and **[Continue, Cursor and other MCP clients](https://enapt.github.io/SwarmLLM/api/mcp.html)** — setup notes
+- **[Claude Code](https://enapt.github.io/SwarmLLM/api/anthropic.html)**, **[OpenClaw](integrations/openclaw/)** (a plugin that adds TedLasso AI to OpenClaw's setup wizard) and **[Continue, Cursor and other MCP clients](https://enapt.github.io/SwarmLLM/api/mcp.html)** — setup notes
 - **[Configuration](https://enapt.github.io/SwarmLLM/configuration/reference.html)** and **[command line](https://enapt.github.io/SwarmLLM/configuration/cli-env.html)**
 - **[Architecture](docs/ARCHITECTURE.md)** ([every document, one page](docs/README.md)), **[performance](https://enapt.github.io/SwarmLLM/operations/performance.html)** and **[how it compares](https://enapt.github.io/SwarmLLM/comparison.html)**
 
@@ -516,7 +520,7 @@ To build it yourself:
 
 ```bash
 # Requires Rust 1.90+
-git clone https://github.com/enapt/SwarmLLM.git && cd SwarmLLM
+# From the tedlasso-ai project folder
 cargo build --release
 ```
 
@@ -524,7 +528,7 @@ GPU builds — the build command for each release variant — are in [CONTRIBUTI
 **[Contributing](CONTRIBUTING.md)** covers building, testing and sending a pull
 request; the **[changelog](CHANGELOG.md)** says what changed recently.
 
-## Built in the open
+## Upstream development
 
 SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and

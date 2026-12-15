@@ -83,7 +83,7 @@ impl Daemon {
             data_dir = %self.config.node.data_dir.display(),
             bootstrap_peers = self.config.network.bootstrap_peers.len(),
             auto_manage = self.config.auto_manage.enabled,
-            "SwarmLLM daemon starting with resolved config"
+            "TedLasso AI daemon starting with resolved config"
         );
         tracing::debug!(
             port = self.config.node.listen_port,
@@ -598,7 +598,7 @@ impl Daemon {
         tracing::info!(
             node_id = %self.identity.node_id(),
             port = self.config.node.listen_port,
-            "SwarmLLM daemon running"
+            "TedLasso AI daemon running"
         );
 
         // Plain stderr banner — fires regardless of tracing log level or
@@ -610,7 +610,7 @@ impl Daemon {
         eprintln!();
         eprintln!("============================================================");
         if anchor {
-            eprintln!("  SwarmLLM ANCHOR is running (bootstrap / relay only)");
+            eprintln!("  TedLasso AI ANCHOR is running (bootstrap / relay only)");
             eprintln!("  Inference disabled — no models, no downloads.");
             eprintln!("  Dashboard:  http://127.0.0.1:{port}  (loopback only)");
             eprintln!(
@@ -619,7 +619,7 @@ impl Daemon {
                 port
             );
         } else {
-            eprintln!("  SwarmLLM is running");
+            eprintln!("  TedLasso AI is running");
             eprintln!("  Dashboard:  http://localhost:{port}");
             eprintln!("  API key:    {}", api_key_path.display());
             eprintln!("  OpenAI API: http://localhost:{port}/v1/chat/completions");
@@ -631,7 +631,7 @@ impl Daemon {
             crate::daemon::state::ActivityEvent::new(
                 "system",
                 "daemon_started",
-                format!("SwarmLLM started on port {}", self.config.node.listen_port),
+                format!("TedLasso AI started on port {}", self.config.node.listen_port),
             )
             .with_node(format!("{}", self.identity.node_id()))
             .with_detail_num(self.config.node.listen_port as i64),

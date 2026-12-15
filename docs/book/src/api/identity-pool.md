@@ -21,7 +21,7 @@ Peer identity directory (nicknames, regions, tiers).
 
 Link multiple devices owned by the same user, so they serve each other privately and the owner can pin models to them. Credit forwarding to the owner's balance still runs underneath, but credits are dormant and nothing shows a balance (`docs/CREDITS_DESIGN.md`).
 
-> **Terminology**: "My Devices" in the UI (More → My Devices). This is different from connecting to the SwarmLLM network — linking devices groups your own hardware, while the network connects you with other people.
+> **Terminology**: "My Devices" in the UI (More → My Devices). This is different from connecting to the TedLasso AI network — linking devices groups your own hardware, while the network connects you with other people.
 
 ### Quick Start (CLI)
 
@@ -99,7 +99,7 @@ Per-pool credit rate overrides.
 
 ## Private Mode
 
-Keep your OWN requests on your device group. By default this also admits other SwarmLLM computers on your local network (`pool.private_mode_allow_lan = true`); set it to `false` to keep requests on your own devices only. It does not stop your node serving the swarm.
+Keep your OWN requests on your device group. By default this also admits other TedLasso AI computers on your local network (`pool.private_mode_allow_lan = true`); set it to `false` to keep requests on your own devices only. It does not stop your node serving the swarm.
 
 ### GET /api/pool/private-mode
 Current state + coverage summary. Returns `enabled`, `allow_lan`, `offline_mode`, and `coverage` object.

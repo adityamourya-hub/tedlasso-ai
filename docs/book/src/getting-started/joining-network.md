@@ -1,12 +1,12 @@
 # Joining the Network
 
-You don't have to do anything to join: a new SwarmLLM connects to the public swarm by itself through a built-in starting computer, then finds more computers from there.
+You don't have to do anything to join: a new TedLasso AI connects to the public swarm by itself through a built-in starting computer, then finds more computers from there.
 
 ## Automatic Discovery
 
-SwarmLLM finds other computers automatically:
+TedLasso AI finds other computers automatically:
 
-- **Public swarm:** on first start SwarmLLM contacts a built-in starting computer and learns about others from it.
+- **Public swarm:** on first start TedLasso AI contacts a built-in starting computer and learns about others from it.
 - **Same network (LAN):** computers on the same Wi-Fi or home network find each other within seconds.
 - **Returning users:** computers you've connected to before are remembered and reconnected on start-up.
 - **Peer exchange:** connected computers share their lists of other computers with you.
@@ -21,7 +21,7 @@ To connect straight to a friend's computer:
 
 > The address is scrambled so your IP address isn't readable at a glance, but anyone who has the whole address can decode it — share it only with people you'd give your IP address to.
 
-This connects you to the SwarmLLM network. To link **your own** devices into a private group, use **More → My Devices** instead (see [Private Networks](#private-networks)).
+This connects you to the TedLasso AI network. To link **your own** devices into a private group, use **More → My Devices** instead (see [Private Networks](#private-networks)).
 
 ## Manual Bootstrap
 
@@ -50,7 +50,7 @@ gossip_network_id = "my-private-network"
 treat it as one.** It separates announcements. It does not stop your computer
 sending work to a computer outside the group: which machines hold which model
 parts is also learned through the shared peer-to-peer directory, which every
-SwarmLLM computer takes part in regardless of this setting. Measured on a test
+TedLasso AI computer takes part in regardless of this setting. Measured on a test
 group whose very first request was answered by a public computer.
 
 **To actually keep work inside a set of machines, use a device group and turn
@@ -59,7 +59,7 @@ on Private Mode:**
 ```toml
 [pool]
 private_mode_allow_lan = false   # default is true, and "LAN" includes any
-                                 # other SwarmLLM computer on the same network
+                                 # other TedLasso AI computer on the same network
 ```
 
 Then link the computers into a group: on the first one, open **More → My
@@ -76,10 +76,10 @@ reload it (`POST /api/admin/config/reload`).
 
 ## Firewall & internet reachability
 
-SwarmLLM needs **TCP port 8810** (P2P primary transport) and optionally **UDP port 8800** (QUIC) open. On the same LAN, computers find each other by themselves — no ports to open. To be reachable **across the internet**, SwarmLLM tries these by itself — usually there is nothing to do:
+TedLasso AI needs **TCP port 8810** (P2P primary transport) and optionally **UDP port 8800** (QUIC) open. On the same LAN, computers find each other by themselves — no ports to open. To be reachable **across the internet**, TedLasso AI tries these by itself — usually there is nothing to do:
 
-- **UPnP** (on by default) — opens the port on a cooperative home router automatically. A router gives a port to **one** computer only, so with **two** SwarmLLM computers behind the same router the second asks for a different public port (its log says `UPnP: peers reach this node on public port …`), and both can be reached directly with nothing to set. A router that only maps a port to the same number refuses the second instead (the log says `UPnP: the router did not open port …`): start that one on a different port (`swarmllm run -p 8801`).
-- **A relay** (on by default) — if your computer can't be reached directly, even behind CGNAT, it is reached through a publicly-reachable SwarmLLM computer.
+- **UPnP** (on by default) — opens the port on a cooperative home router automatically. A router gives a port to **one** computer only, so with **two** TedLasso AI computers behind the same router the second asks for a different public port (its log says `UPnP: peers reach this node on public port …`), and both can be reached directly with nothing to set. A router that only maps a port to the same number refuses the second instead (the log says `UPnP: the router did not open port …`): start that one on a different port (`swarmllm run -p 8801`).
+- **A relay** (on by default) — if your computer can't be reached directly, even behind CGNAT, it is reached through a publicly-reachable TedLasso AI computer.
 - **Manual port-forward** (TCP 8810 + UDP 8800 to your machine) plus `external_address` in config, if you want a direct connection the router won't open by itself.
 
 If a **My Devices** invite code says *"only works on your local network,"* your computer isn't internet-reachable yet. See **[docs/NETWORKING.md](https://github.com/enapt/SwarmLLM/blob/main/docs/NETWORKING.md)** for the full guide — including the CGNAT check and how to run your own anchor node.

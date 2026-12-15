@@ -5,7 +5,7 @@ reader it is written for. **Current** documents describe the code as it is now;
 **history** is kept only to explain why, and is never the place to look up how
 something works today.
 
-## Using SwarmLLM
+## Using TedLasso AI
 
 | Document | What it answers |
 |---|---|

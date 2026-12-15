@@ -1,7 +1,7 @@
 {
   "id": "swarmllm",
-  "name": "SwarmLLM",
-  "description": "Use models served by a SwarmLLM node \u2014 a peer-to-peer inference network on your own machine \u2014 as an OpenClaw model provider.",
+  "name": "TedLasso AI",
+  "description": "Use models served by a TedLasso AI node \u2014 a peer-to-peer inference network on your own machine \u2014 as an OpenClaw model provider.",
   "version": "0.1.0",
   "categories": [
     "models"
@@ -55,10 +55,10 @@
       "provider": "swarmllm",
       "method": "custom",
       "choiceId": "swarmllm",
-      "choiceLabel": "SwarmLLM",
+      "choiceLabel": "TedLasso AI",
       "choiceHint": "Free models from a peer-to-peer swarm on your own machine",
       "groupId": "swarmllm",
-      "groupLabel": "SwarmLLM",
+      "groupLabel": "TedLasso AI",
       "groupHint": "Peer-to-peer inference network"
     }
   ],

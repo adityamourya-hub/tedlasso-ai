@@ -363,7 +363,7 @@ mod tests {
 
     #[test]
     fn text_with_no_addresses_comes_back_byte_for_byte() {
-        let report = "SwarmLLM diagnostics\nversion: 0.3.141-alpha\nnode:    225e6fe7f2b5cd74\n\
+        let report = "TedLasso AI diagnostics\nversion: 0.3.141-alpha\nnode:    225e6fe7f2b5cd74\n\
                       uptime:  10h58m\n  9684263580c6660f\n  qwen2.5-14b-instruct-q4-k-m: 1/16 shards\n";
         assert_eq!(r(report), report);
     }

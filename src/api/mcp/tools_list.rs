@@ -9,7 +9,7 @@ pub(super) fn handle_tools_list(id: Option<Value>) -> JsonRpcResponse {
             "tools": [
                 {
                     "name": "chat",
-                    "description": "Send a chat completion request to the SwarmLLM inference engine",
+                    "description": "Send a chat completion request to the TedLasso AI inference engine",
                     "annotations": {
                         "title": "Chat Completion",
                         "readOnlyHint": true,
@@ -50,7 +50,7 @@ pub(super) fn handle_tools_list(id: Option<Value>) -> JsonRpcResponse {
                 },
                 {
                     "name": "models",
-                    "description": "List available models on this SwarmLLM node and network",
+                    "description": "List available models on this TedLasso AI node and network",
                     "annotations": {
                         "title": "List Models",
                         "readOnlyHint": true,
@@ -226,7 +226,7 @@ pub(super) fn handle_tools_list(id: Option<Value>) -> JsonRpcResponse {
                 },
                 {
                     "name": "node_info",
-                    "description": "Get information about this SwarmLLM node: its version, the models it holds and serves, connected peers, request counts, and how many cloud models each provider offers (the `models` tool lists every model).",
+                    "description": "Get information about this TedLasso AI node: its version, the models it holds and serves, connected peers, request counts, and how many cloud models each provider offers (the `models` tool lists every model).",
                     "annotations": {
                         "title": "Node Information",
                         "readOnlyHint": true,

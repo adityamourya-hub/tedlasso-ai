@@ -14372,7 +14372,7 @@ impl ModelProcessPool {
                 outcome = %how,
                 cause = %detail,
                 "the graphics libraries this node started with are gone — no new worker can start, \
-                 on the graphics card OR the processor, until SwarmLLM is restarted"
+                 on the graphics card OR the processor, until TedLasso AI is restarted"
             );
             if first_time {
                 if let Some(tx) = self.activity_tx.get() {
@@ -14412,7 +14412,7 @@ impl ModelProcessPool {
                 "this program can no longer start a new process, so no model can be loaded"
             );
             SwarmError::ServiceUnavailable(format!(
-                "SwarmLLM can no longer start its model worker: {detail}"
+                "TedLasso AI can no longer start its model worker: {detail}"
             ))
         }
     }

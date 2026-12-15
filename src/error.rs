@@ -1593,7 +1593,7 @@ pub fn error_hint_with_key(err: &SwarmError) -> Option<(&'static str, &'static s
         // that machine's disk" was false for the last one.
         SwarmError::LocalOnly(_) => Some((
             "local_only",
-            "This one has to be done on the computer that is running SwarmLLM, \
+            "This one has to be done on the computer that is running TedLasso AI, \
              because it acts on that machine itself. Open the dashboard there \
              and try again — your API key is fine.",
         )),
@@ -1618,7 +1618,7 @@ pub fn error_hint_with_key(err: &SwarmError) -> Option<(&'static str, &'static s
             "mixed_model_copy",
             "This computer's copy of the model is mixed up: part of it comes from a \
              different version of the model file than the rest, so it can't be used \
-             until it is repaired. SwarmLLM repairs it by itself within a few minutes \
+             until it is repaired. TedLasso AI repairs it by itself within a few minutes \
              when it can reach HuggingFace. If it stays like this, delete the model \
              and download it again.",
         )),
@@ -1745,7 +1745,7 @@ pub fn error_hint_with_key(err: &SwarmError) -> Option<(&'static str, &'static s
             "The local_embedding_privacy setting in config.toml is on: this computer \
              prepares every prompt itself and sends it no other way. For this model it \
              can't — it doesn't hold the model's first part, or the computer chosen to run \
-             the first layers is on an older SwarmLLM. Run `swarmllm privacy <name>` to \
+             the first layers is on an older TedLasso AI. Run `swarmllm privacy <name>` to \
              download the model's first and last parts, or set \
              local_embedding_privacy = false in config.toml to let another computer start \
              the reply.",

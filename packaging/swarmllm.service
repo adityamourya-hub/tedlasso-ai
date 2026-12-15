@@ -1,5 +1,5 @@
 [Unit]
-Description=SwarmLLM — Decentralized P2P LLM Inference Node
+Description=TedLasso AI — Decentralized P2P LLM Inference Node
 Documentation=https://github.com/enapt/SwarmLLM
 After=network-online.target
 Wants=network-online.target

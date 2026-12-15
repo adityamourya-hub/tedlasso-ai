@@ -1,9 +1,9 @@
-// OpenClaw provider plugin for SwarmLLM — a peer-to-peer inference network
+// OpenClaw provider plugin for TedLasso AI — a peer-to-peer inference network
 // exposed as an OpenAI-compatible server on the user's own machine.
 //
 // Built on the same SDK helper OpenClaw's bundled vLLM and SGLang providers
 // use, so it inherits their onboarding wizard entry, non-interactive setup
-// flags, and live model discovery from `GET <baseUrl>/models`. A SwarmLLM
+// flags, and live model discovery from `GET <baseUrl>/models`. A TedLasso AI
 // node reports each model's usable context under `context_length`, which is
 // the field that discovery reads; without it OpenClaw would assume a 128k
 // window and every agent turn would be refused as too long.
@@ -122,7 +122,7 @@ export async function prepareSwarmLlmDynamicModel(
 
 /** Shown by `openclaw plugins inspect`; the SDK helper names every entry "Bundled … provider plugin". */
 export const SWARMLLM_PLUGIN_DESCRIPTION =
-  "SwarmLLM provider: models served by a SwarmLLM node and its peer-to-peer swarm";
+  "TedLasso AI provider: models served by a TedLasso AI node and its peer-to-peer swarm";
 
 const provider = defineSelfHostedOpenAICompatibleProvider({
   id: "swarmllm",

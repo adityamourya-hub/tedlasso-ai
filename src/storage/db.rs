@@ -239,7 +239,7 @@ impl Database {
             // second daemon (gotchas #497, #1005).
             Err(e @ redb::DatabaseError::DatabaseAlreadyOpen) => {
                 return Err(OpenFailure::HeldByAnother(SwarmError::Database(format!(
-                    "SwarmLLM is already running with the data folder {}. Stop that \
+                    "TedLasso AI is already running with the data folder {}. Stop that \
                      one first, or start this one with -d and another folder. ({e})",
                     data_dir.display()
                 ))));
@@ -962,7 +962,7 @@ mod tests {
         let Err(SwarmError::Database(why)) = Database::open(dir.path()) else {
             panic!("a second open of a held database must fail");
         };
-        assert!(why.starts_with("SwarmLLM is already running"), "{why}");
+        assert!(why.starts_with("TedLasso AI is already running"), "{why}");
         assert!(why.contains(&dir.path().display().to_string()), "{why}");
         // What a harness greps for a second daemon (gotchas #497, #1005).
         assert!(why.contains("Cannot acquire lock"), "{why}");

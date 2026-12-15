@@ -232,7 +232,7 @@ pub(super) fn refused_mapping_message(udp_port: u16, tcp_port: u16) -> String {
     format!(
         "UPnP: the router did not open port {udp_port} (UDP) or {tcp_port} (TCP) for this \
          computer, nor another port in their place. The usual cause is another device on this \
-         network already holding those ports — for example a second SwarmLLM node — on a router \
+         network already holding those ports — for example a second TedLasso AI node — on a router \
          that maps a port only to the same port number. This node is reached through a relay \
          meanwhile. To make it reachable directly, \
          run it on a different port (`swarmllm run -p <port>`), or stop the other node and \

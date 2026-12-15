@@ -1,6 +1,6 @@
 # OpenAI-Compatible API
 
-SwarmLLM provides a drop-in replacement for the OpenAI API. All endpoints require Bearer token authentication.
+TedLasso AI provides a drop-in replacement for the OpenAI API. All endpoints require Bearer token authentication.
 
 ## POST /v1/chat/completions
 
@@ -244,7 +244,7 @@ change it.
 
 ## GET /v1/status
 
-Node status (SwarmLLM extension).
+Node status (TedLasso AI extension).
 
 ```bash
 curl http://localhost:8800/v1/status \
@@ -334,9 +334,9 @@ curl -N http://localhost:8800/v1/chat/completions \
 ### OpenClaw
 
 [OpenClaw](https://github.com/openclaw/openclaw) accepts any OpenAI-compatible
-server as a model provider. The simplest route is the SwarmLLM plugin in
+server as a model provider. The simplest route is the TedLasso AI plugin in
 [`integrations/openclaw`](https://github.com/enapt/SwarmLLM/tree/main/integrations/openclaw):
-it adds SwarmLLM to OpenClaw's setup wizard and discovers every model the node
+it adds TedLasso AI to OpenClaw's setup wizard and discovers every model the node
 serves with its real context window:
 
 ```bash
@@ -360,7 +360,7 @@ provider to `~/.openclaw/openclaw.json`:
         apiKey: "${SWARMLLM_API_KEY}",
         api: "openai-completions",
         timeoutSeconds: 300,
-        models: [{ id: "meta-llama-3.1-8b-instruct-q4-k-m", name: "SwarmLLM Llama 3.1 8B",
+        models: [{ id: "meta-llama-3.1-8b-instruct-q4-k-m", name: "TedLasso AI Llama 3.1 8B",
                    contextWindow: 65536, maxTokens: 4096,
                    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
       },
@@ -370,7 +370,7 @@ provider to `~/.openclaw/openclaw.json`:
 }
 ```
 
-Two requirements, both on the SwarmLLM side:
+Two requirements, both on the TedLasso AI side:
 
 - **A real key.** OpenClaw accepts a non-secret marker such as `"ollama-local"`
   for loopback servers, but a marker sends no `Authorization` header at all,

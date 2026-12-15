@@ -1,10 +1,10 @@
-// What a fresh SwarmLLM node looks like from the outside. Kept in one place so
+// What a fresh TedLasso AI node looks like from the outside. Kept in one place so
 // the plugin entry, its tests and the README cannot drift apart.
 
 /** Where a node serves its OpenAI-compatible API by default (`swarmllm run -p 8800`). */
 export const SWARMLLM_DEFAULT_BASE_URL = "http://127.0.0.1:8800/v1";
 
-export const SWARMLLM_PROVIDER_LABEL = "SwarmLLM";
+export const SWARMLLM_PROVIDER_LABEL = "TedLasso AI";
 
 /**
  * The same variable the daemon itself reads as its API-key override, so one
