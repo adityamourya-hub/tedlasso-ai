@@ -5,7 +5,7 @@
 
 Run an open language model on your computer, chat with it in a browser, or call it from an app. When a model is too large for one machine, TedLasso AI can split the work across connected computers.
 
-TedLasso AI is a fork of [SwarmLLM](https://github.com/enapt/SwarmLLM). It keeps the `swarmllm` executable, configuration paths, and network protocol so existing tools can connect.
+
 
 ## Choose where requests run
 
